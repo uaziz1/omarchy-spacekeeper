@@ -27,6 +27,7 @@ Panel {
   property int cursor: 0
   property bool cursorActive: false
   property int part: 0           // 0 open, 1 rename, 2 reset, 3 snapshot
+  property bool cursorPlaced: false  // moved by the user since the panel opened
   property int hCursor: -1
   property string confirmKey: ""
   readonly property int footerCount: 4
@@ -64,6 +65,16 @@ Panel {
     return screen ? Hyprland.monitorFor(screen) : Hyprland.focusedMonitor
   }
   readonly property int activeId: monitor && monitor.activeWorkspace ? monitor.activeWorkspace.id : -1
+  // What the engine is doing right now ({cmd, args} or {}), from its busy file.
+  property var busy: ({})
+  readonly property bool isBusy: busy && busy.cmd !== undefined && String(busy.cmd) !== ""
+  readonly property bool multiMonitor: {
+    for (var i = 1; i < spaces.length; i++) if (spaces[i].block !== spaces[0].block) return true
+    return false
+  }
+  // On the bar a long name is shortened; the tooltip has it in full.
+  readonly property string barName: currentName.length > 18 ? currentName.slice(0, 17) + "…" : currentName
+
   readonly property string currentName: {
     for (var i = 0; i < spaces.length; i++) if (spaces[i].saved && spaces[i].id === activeId) return String(spaces[i].name)
     return ""
@@ -98,6 +109,9 @@ Panel {
           var data = JSON.parse(text)
           root.spaces = data.spaces instanceof Array ? data.spaces : []
           root.configExists = data.exists === true
+          // The list can arrive just after the panel opens: start the cursor
+          // on the current space unless the user has already moved it.
+          if (root.opened && !root.cursorPlaced) root.cursor = Math.max(0, root.indexOfActive())
         } catch (e) {}
       }
     }
@@ -108,6 +122,28 @@ Panel {
     watchChanges: true
     printErrors: false
     onFileChanged: { reload(); root.refresh() }
+  }
+
+  FileView {
+    id: busyFile
+    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/spacekeeper-busy"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: { try { root.busy = JSON.parse(text() || "{}") || {} } catch (e) { root.busy = {} } }
+  }
+
+  function busyText() {
+    if (!root.isBusy) return ""
+    var what = (busy.args || []).join(" ")
+    var labels = {
+      up: strings.t("busy.up", "Opening %1"), reset: strings.t("busy.reset", "Reopening %1"),
+      snapshot: strings.t("busy.save", "Saving %1"), rename: strings.t("busy.rename", "Renaming %1"),
+      swap: strings.t("busy.swap", "Swapping %1"), move: strings.t("busy.move", "Moving %1"),
+      restore: strings.t("busy.restore", "Restoring a version")
+    }
+    var label = labels[busy.cmd] || strings.t("busy.working", "Working %1")
+    return label.arg(what === "" ? strings.t("busy.all", "everything") : what).trim() + "…"
   }
 
   // The engine touches this after every action, saved or not (a swap of
@@ -144,7 +180,7 @@ Panel {
     editing = -1
     view = "spaces"
     confirmKey = ""
-    if (opened) { refresh(); cursorActive = true; part = 0; cursor = Math.max(0, indexOfActive()) }
+    if (opened) { refresh(); cursorActive = true; cursorPlaced = false; part = 0; cursor = Math.max(0, indexOfActive()) }
   }
 
   // Keys go to the panel's key catcher; after a rename or a view change, or a
@@ -209,6 +245,7 @@ Panel {
 
   function startRename(index) { root.editing = root.editing === index ? -1 : index }
   function finishRename(space, name) {
+    if (root.nameProblem(space, name) !== "" && String(name || "").trim() !== "") return  // keep editing
     root.editing = -1
     root.renamedAt = Date.now()
     var clean = String(name || "").trim()
@@ -258,7 +295,39 @@ Panel {
     var locale = Qt.locale(Commons.I18n.formatLocale)
     var today = new Date()
     var sameDay = d.toDateString() === today.toDateString()
-    return sameDay ? d.toLocaleTimeString(locale, "HH:mm") : d.toLocaleString(locale, "MMM d HH:mm")
+    var time = d.toLocaleTimeString(locale, Locale.ShortFormat)
+    return sameDay ? time : d.toLocaleDateString(locale, "MMM d") + " " + time
+  }
+
+  // What produced a version, worded here (the engine records it as data;
+  // older versions only have English text).
+  function eventText(ev, fallback) {
+    if (!ev || !ev.kind) return String(fallback || strings.t("event.earlier", "Earlier version"))
+    switch (ev.kind) {
+    case "saveAll": return strings.t("event.saveAll", "Saved all")
+    case "save": return strings.t("event.save", "Saved %1").arg((ev.names || []).join(", "))
+    case "saveNew": return strings.t("event.saveNew", "Saved %1 as a space").arg((ev.names || []).join(", "))
+    case "rename": return strings.t("event.rename", "Renamed %1 → %2").arg(ev.from).arg(ev.to)
+    case "swap": return strings.t("event.swap", "Swapped %1 and %2").arg(ev.a).arg(ev.b)
+    case "move": return strings.t("event.move", "Moved %1 to %2").arg(ev.name).arg(ev.to)
+    case "restore": return strings.t("event.restore", "Restored: %1").arg(eventText(ev.of, ev.action))
+    case "merged": return strings.tn("event.merged", ev.count).arg(Commons.I18n.formatNumber(ev.count))
+      .arg(eventText(ev.first, "")).arg(eventText(ev.last, ""))
+    }
+    return String(fallback || "")
+  }
+
+  // Is this name usable for that space? "" when it is, else why not.
+  function nameProblem(space, name) {
+    var clean = String(name || "").trim().replace(/\s+/g, " ")
+    if (clean === "") return strings.t("rename.empty", "Type a name")
+    if (/^#?\d+$/.test(clean)) return strings.t("rename.number", "A name needs letters; numbers mean workspaces")
+    for (var i = 0; i < root.spaces.length; i++) {
+      var other = root.spaces[i]
+      if (other.saved && other.id !== space.id && String(other.name).toLowerCase() === clean.toLowerCase())
+        return strings.t("rename.taken", "There is already a space called %1").arg(other.name)
+    }
+    return ""
   }
 
   // What restoring a version would change, compared with now.
@@ -293,6 +362,7 @@ Panel {
 
   function moveCursor(dx, dy) {
     root.cursorActive = true
+    root.cursorPlaced = true
     root.confirmKey = ""
     if (root.view === "history") {
       if (dy !== 0) root.hCursor = Math.max(-1, Math.min(root.versions.length - 1, root.hCursor + dy))
@@ -368,13 +438,14 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰕰"
-    labelText: vertical ? "" : root.currentName
+    text: root.isBusy ? "󰔟" : "󰕰"
+    labelText: vertical ? "" : root.barName
     slotSize: root.currentName !== "" && !vertical
       ? Style.bar.iconSlot + Style.space(8) + labelMetrics.advanceWidth
       : Style.bar.iconSlot
-    tooltipText: strings.t("bar.tooltip", "%1 · click: spaces · right-click: history")
-      .arg(root.currentName !== "" ? root.currentName : "Spacekeeper")
+    tooltipText: root.isBusy ? root.busyText()
+      : strings.t("bar.tooltip", "%1 · click: spaces · right-click: history")
+        .arg(root.currentName !== "" ? root.currentName : "Spacekeeper")
     onPressed: function(b) {
       if (b === Qt.RightButton) { root.open(); Qt.callLater(root.showHistory) }
       else root.toggle()
@@ -393,7 +464,7 @@ Panel {
     id: labelMetrics
     font.family: root.fontFamily
     font.pixelSize: Style.font.body
-    text: root.currentName
+    text: root.barName
   }
 
   // ------------------------------------------------------------ panel
@@ -449,10 +520,10 @@ Panel {
           PlainLabel {
             anchors.right: parent.right
             anchors.verticalCenter: header.verticalCenter
-            visible: root.spaces.length > 1
-            opacity: 0.5
+            visible: root.isBusy || root.spaces.length > 1
+            opacity: root.isBusy ? 0.9 : 0.5
             font.pixelSize: Style.font.caption
-            text: strings.t("panel.dragHint", "drag 󰆾 to move · Shift+drag to swap")
+            text: root.isBusy ? root.busyText() : strings.t("panel.dragHint", "drag 󰆾 to reorder")
           }
         }
 
@@ -461,7 +532,7 @@ Panel {
           width: parent.width
           wrapMode: Text.Wrap
           opacity: 0.7
-          text: strings.t("panel.empty", "Nothing saved yet. Arrange your workspaces the way you like them, then press Snapshot all.")
+          text: strings.t("panel.empty", "Nothing saved yet. Arrange your workspaces the way you like them, then press Save all.")
         }
 
         // Rows scroll when there are more than fit; header and footer stay put.
@@ -505,9 +576,23 @@ Panel {
               readonly property bool here: modelData.id === root.activeId
               readonly property bool editing: root.editing === index
               readonly property bool hot: rowMouse.containsMouse || (root.cursorActive && root.view === "spaces" && root.cursor === index)
+              // With several monitors, each monitor's spaces get a heading.
+              readonly property bool firstOfMonitor: root.multiMonitor
+                && (index === 0 || root.spaces[index - 1].block !== modelData.block)
+              readonly property real headerHeight: firstOfMonitor ? Style.space(26) : 0
               width: parent.width
-              implicitHeight: Style.space(36)
+              implicitHeight: Style.space(36) + headerHeight
               z: grip.drag.active ? 10 : 0
+
+              PlainLabel {
+                visible: row.firstOfMonitor
+                x: Style.space(6)
+                y: Style.space(6)
+                opacity: 0.6
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                text: String(row.modelData.monitorLabel || "").toUpperCase()
+              }
 
               DropArea {
                 id: drop
@@ -516,6 +601,7 @@ Panel {
                 onDropped: function(event) {
                   var source = event.source ? event.source.space : null
                   if (!source || source.id === row.modelData.id) return
+                  if (source.block !== row.modelData.block) return  // spaces stay on their monitor
                   if (event.source.swapOnly) root.swapSpaces(source, row.modelData)
                   else root.moveSpace(source, row.modelData)
                 }
@@ -527,13 +613,14 @@ Panel {
                 readonly property var source: drop.containsDrag && drop.drag.source ? drop.drag.source : null
                 readonly property bool below: source !== null && source.rowIndex < row.index
                 visible: source !== null && source.rowIndex !== row.index && !source.swapOnly
+                  && source.space.block === row.modelData.block
                 z: 20
                 x: Style.space(4)
                 width: parent.width - Style.space(8)
                 height: Math.max(2, Style.space(3))
                 radius: height / 2
                 color: Commons.Color.accent
-                y: below ? parent.height - height / 2 + Style.space(1) : -height / 2 - Style.space(1)
+                y: below ? parent.height - height / 2 + Style.space(1) : row.headerHeight - height / 2 - Style.space(1)
               }
 
               Item {
@@ -541,8 +628,9 @@ Panel {
                 property var space: row.modelData
                 property bool swapOnly: false   // Shift held: swap instead of move
                 property int rowIndex: row.index
+                y: row.headerHeight
                 width: row.width
-                height: row.height
+                height: row.height - row.headerHeight
                 Drag.active: grip.drag.active
                 Drag.source: tile
                 Drag.keys: ["spacekeeper-space"]
@@ -570,7 +658,7 @@ Panel {
                   enabled: !row.editing
                   cursorShape: Qt.PointingHandCursor
                   onClicked: root.openSpace(row.modelData)
-                  onEntered: { root.cursor = row.index; root.part = 0 }
+                  onEntered: { root.cursorPlaced = true; root.cursor = row.index; root.part = 0 }
                 }
 
                 PlainLabel {
@@ -597,7 +685,7 @@ Panel {
                     onReleased: function(mouse) {
                       tile.swapOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0
                       tile.Drag.drop()
-                      tile.y = 0
+                      tile.y = row.headerHeight
                     }
                   }
 
@@ -667,10 +755,20 @@ Panel {
                     forceActiveFocus()
                   }
                   // Enter saves the name and stops here, so it doesn't open the space.
+                  readonly property string problem: root.nameProblem(row.modelData, text)
                   Keys.onReturnPressed: function(event) { event.accepted = true; root.finishRename(row.modelData, text) }
                   Keys.onEnterPressed: function(event) { event.accepted = true; root.finishRename(row.modelData, text) }
+
+                  PanelToolTip {
+                    visible: nameField.visible && nameField.problem !== "" && nameField.text !== ""
+                    text: nameField.problem
+                  }
                   Keys.onEscapePressed: function(event) { event.accepted = true; root.editing = -1 }
-                  onActiveFocusChanged: if (!activeFocus && row.editing) root.editing = -1
+                  // Clicking away keeps a usable name; anything else is dropped.
+                  onActiveFocusChanged: if (!activeFocus && row.editing) {
+                    if (problem === "") root.finishRename(row.modelData, text)
+                    else root.editing = -1
+                  }
                 }
 
                 Row {
@@ -687,8 +785,8 @@ Panel {
                     font.italic: !row.saved
                     text: !row.saved ? strings.t("row.notSaved", "not saved")
                       : row.modelData.open > 0
-                        ? strings.t("row.openCount", "%1 open").arg(Commons.I18n.formatNumber(row.modelData.open))
-                        : strings.t("row.closed", "closed")
+                        ? strings.tn("row.windows", row.modelData.open).arg(Commons.I18n.formatNumber(row.modelData.open))
+                        : strings.t("row.closed", "not open")
                     rightPadding: Style.space(4)
                   }
 
@@ -700,7 +798,7 @@ Panel {
                     bordered: arming
                     accent: arming ? Commons.Color.urgent : Commons.Color.accent
                     hasCursor: root.hasRowCursor(row.index, 2)
-                    tooltipText: arming ? "" : strings.t("row.reset", "Reset (x): close its windows and open them again")
+                    tooltipText: arming ? "" : strings.t("row.reset", "Reopen fresh (x): close its windows and open them again as saved")
                     foreground: root.fg
                     fontFamily: root.fontFamily
                     fontSize: Style.font.caption
@@ -708,10 +806,10 @@ Panel {
                   }
 
                   Button {
-                    iconText: "󰄀"
+                    iconText: "󰆓"
                     hasCursor: root.hasRowCursor(row.index, 3)
                     tooltipText: row.saved
-                      ? strings.t("row.snapshot", "Snapshot (s): save what is open on it now")
+                      ? strings.t("row.snapshot", "Save (s): remember what is open on it now")
                       : strings.t("row.save", "Save it as a space (s)")
                     foreground: root.fg
                     fontFamily: root.fontFamily
@@ -853,7 +951,7 @@ Panel {
                   width: parent.width
                   elide: Text.ElideRight
                   font.pixelSize: Style.font.body
-                  text: version.modelData.action
+                  text: root.eventText(version.modelData.event, version.modelData.action)
                 }
 
                 PlainLabel {
@@ -873,7 +971,7 @@ Panel {
                 opacity: 0.6
                 font.pixelSize: Style.font.caption
                 font.italic: true
-                text: strings.t("history.current", "current")
+                text: strings.t("history.current", "now")
               }
 
               Button {
@@ -926,8 +1024,8 @@ Panel {
             Button {
               hasCursor: root.cursorActive && root.view === "spaces" && root.cursor === root.spaces.length + 1
               CursorRing { shown: parent.hasCursor }
-              iconText: "󰄀"
-              text: strings.t("footer.snapshotAll", "Snapshot all")
+              iconText: "󰆓"
+              text: strings.t("footer.snapshotAll", "Save all")
               bordered: true
               foreground: root.fg
               fontFamily: root.fontFamily

@@ -212,7 +212,7 @@ def merged_label(items):
     return f"{len(items)} changes: {items[0]} … {items[-1]}"
 
 
-def save(cfg, action="Saved", kind="other"):
+def save(cfg, action="Saved", kind="other", event=None):
     """Write the config without the path ever going missing: the old file is
     copied to a backup, the new one written beside it and swapped in. The
     backup is labelled with the action that produced it, so the history can
@@ -243,12 +243,19 @@ def save(cfg, action="Saved", kind="other"):
         shutil.copy2(CONFIG, backup)
         h["versions"][os.path.basename(backup)] = {
             "action": cur.get("action") or "Earlier version",
+            "event": cur.get("event"),
             "time": cur.get("time") or iso(os.path.getmtime(CONFIG))}
         for old in backups()[KEEP_BACKUPS:]:
             os.remove(old)
     write_atomic(CONFIG, text)
+    # `action` is English text for the terminal and as a fallback; `event` is
+    # the same thing as data, which the panel words in the user's language.
+    event = event or {"kind": kind}
     items = (cur.get("items") or [cur.get("action")]) + [action] if merge else [action]
-    h["current"] = {"action": merged_label(items), "time": iso(time.time()), "kind": kind, "items": items}
+    events = (cur.get("events") or [cur.get("event")]) + [event] if merge else [event]
+    shown = event if len(events) == 1 else {"kind": "merged", "count": len(events), "first": events[0], "last": events[-1]}
+    h["current"] = {"action": merged_label(items), "time": iso(time.time()), "kind": kind,
+                    "items": items, "events": events, "event": shown}
     present = {os.path.basename(p) for p in backups()}
     h["versions"] = {k: v for k, v in h["versions"].items() if k in present}
     write_atomic(history_path(), json.dumps(h, indent=1, ensure_ascii=False) + "\n")
@@ -315,7 +322,7 @@ def history():
     now_cfg = load() if os.path.exists(CONFIG) else {"settings": {}, "spaces": []}
     if os.path.exists(CONFIG):
         cur = h["current"]
-        out.append({"id": "now", "action": cur.get("action") or "Earlier version",
+        out.append({"id": "now", "action": cur.get("action") or "Earlier version", "event": cur.get("event"),
                     "time": cur.get("time") or iso(os.path.getmtime(CONFIG)),
                     "spaces": summary(now_cfg), "changes": []})
     for i, path in enumerate(backups()):
@@ -323,7 +330,7 @@ def history():
         meta = h["versions"].get(name, {})
         ver_cfg = load(path)
         out.append({"id": name.rsplit(".", 1)[-1], "index": i + 1,
-                    "action": meta.get("action") or "Earlier version",
+                    "action": meta.get("action") or "Earlier version", "event": meta.get("event"),
                     "time": meta.get("time") or iso(os.path.getmtime(path)),
                     "spaces": summary(ver_cfg), "changes": changes(now_cfg, ver_cfg)})
     return out
@@ -904,12 +911,14 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
         print("\n" + dump(cfg))
         return created
     if every:
-        action = "Snapshot all"
+        action, event = "Saved all", {"kind": "saveAll"}
     elif created and not spaces:
         action = "Saved " + ", ".join(f"workspace {c['workspace']}" for c in created) + " as a space"
+        event = {"kind": "saveNew", "names": [c["name"] for c in created]}
     else:
-        action = "Snapshot " + ", ".join(x["name"] for x in list(spaces) + created)
-    result = save(cfg, action, "snapshot")
+        names = [x["name"] for x in list(spaces) + created]
+        action, event = "Saved " + ", ".join(names), {"kind": "save", "names": names}
+    result = save(cfg, action, "snapshot", event)
     print("Nothing changed since the last save; no new version." if result == "unchanged" else f"Saved {CONFIG}")
     return created
 
@@ -933,7 +942,7 @@ def rename(cfg, space, new):
     for g in space["groups"]:
         if g["name"] == old:
             g["name"] = new
-    save(cfg, f"Renamed {old} → {new}", "rename")
+    save(cfg, f"Renamed {old} → {new}", "rename", {"kind": "rename", "from": old, "to": new})
     print(f"Renamed {old} to {new}")
 
 
@@ -1019,7 +1028,8 @@ def swap(cfg, a, b):
     label = lambda sp, slot: sp["name"] if sp else f"workspace {slot}"
     if sa or sb:
         cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
-        save(cfg, f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}", "swap")
+        save(cfg, f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}", "swap",
+             {"kind": "swap", "a": label(sa, slot_a), "b": label(sb, slot_b)})
     print(f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}")
 
 
@@ -1077,7 +1087,8 @@ def move(cfg, a, b):
     name = sa["name"] if sa else f"workspace {(ida - 1) % 10 + 1}"
     if any(entries[w] for w in order):
         cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
-        save(cfg, f"Moved {name} to {(cur - 1) % 10 + 1}", "move")
+        save(cfg, f"Moved {name} to {(cur - 1) % 10 + 1}", "move",
+             {"kind": "move", "name": name, "to": (cur - 1) % 10 + 1})
     print(f"Moved {name} to {(cur - 1) % 10 + 1}; {abs(j - i) - 1} in between shifted along")
 
 
@@ -1126,7 +1137,8 @@ def restore(cfg, vid, arrange=True):
     old = load(path)
     moved = rearrange(cfg, old) if arrange else 0
     what = meta.get("action") or "earlier version"
-    result = save(old, f"Restored: {what} ({when[11:16] if when[:10] == iso(time.time())[:10] else when.replace('T', ' ')[:16]})", "restore")
+    result = save(old, f"Restored: {what} ({when[11:16] if when[:10] == iso(time.time())[:10] else when.replace('T', ' ')[:16]})",
+                  "restore", {"kind": "restore", "time": when, "of": meta.get("event"), "action": what})
     if result == "unchanged":
         print("That version is the same as now; nothing to restore.")
         return
@@ -1160,8 +1172,19 @@ def unsaved(cfg, cl):
     return out
 
 
+def monitor_label(block, rows):
+    row = next((r for r in rows if r[0] == block), None)
+    if not row:
+        return f"Monitor {block + 1}"
+    conn, desc = row[1], row[2]
+    if conn.startswith("eDP") or conn.startswith("LVDS"):
+        return "Built-in display"
+    return desc or conn or f"Monitor {block + 1}"
+
+
 def status(cfg):
     cl = clients()
+    rows = blocks()
     out = []
     for s in cfg["spaces"]:
         wid = ws_id(s)
@@ -1172,6 +1195,9 @@ def status(cfg):
         out.append({"name": "", "workspace": (wid - 1) % 10 + 1, "id": wid, "monitor": "", "open": n,
                     "windows": 0, "pin": [], "saved": False})
     out.sort(key=lambda x: x["id"])
+    for x in out:
+        x["block"] = (x["id"] - 1) // 10
+        x["monitorLabel"] = monitor_label(x["block"], rows)
     return {"config": CONFIG, "exists": os.path.exists(CONFIG), "settings": cfg["settings"], "spaces": out}
 
 
@@ -1191,6 +1217,15 @@ def mark_changed():
     try:
         with open(runtime_file("changed"), "w") as f:
             f.write(str(time.time_ns()))
+    except OSError:
+        pass
+
+
+def set_busy(cmd, args):
+    """What the engine is doing right now, for the bar and panel (they watch
+    this file): {"cmd": ..., "args": [...]}, or an empty object when idle."""
+    try:
+        write_atomic(runtime_file("busy"), json.dumps({"cmd": cmd, "args": args} if cmd else {}))
     except OSError:
         pass
 
@@ -1280,7 +1315,9 @@ def main():
             print(f"{s['workspace']:>2}  {s['name']:<16} {s['open']} of its windows open" + (f"  (pinned: {', '.join(s['pin'])})" if s["pin"] else ""))
     elif cmd == "status":
         if not os.path.exists(runtime_file("changed")):
-            mark_changed()  # so the panel has a file to watch
+            mark_changed()  # so the panel has files to watch
+        if not os.path.exists(runtime_file("busy")):
+            set_busy("", [])
         print(json.dumps(status(cfg)))
     elif cmd == "pins":
         print(json.dumps(pins(cfg)))
@@ -1289,9 +1326,13 @@ def main():
 
 
 if __name__ == "__main__":
-    mutating = len(sys.argv) > 1 and sys.argv[1] in ("up", "reset", "snapshot", "rename", "swap", "move", "restore")
+    mutating = len(sys.argv) > 1 and sys.argv[1] in ("up", "reset", "snapshot", "rename", "swap", "move", "restore") \
+        and "--print" not in sys.argv
+    if mutating:
+        set_busy(sys.argv[1], [a for a in sys.argv[2:] if not a.startswith("--")])
     try:
         main()
     finally:
-        if mutating and "--print" not in sys.argv:
+        if mutating:
+            set_busy("", [])
             mark_changed()

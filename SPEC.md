@@ -135,6 +135,15 @@ Brave, Chromium, Google Chrome, Microsoft Edge, Vivaldi. Firefox later.
 - Panel: lists scroll (capped to the screen height) with header and footer fixed; the cursor keeps its row in view; right-click on the bar opens History; the bar always has a tooltip.
 - Panel: History view (footer button or `omarchy-shell spacekeeper.panel history`), "Move open windows too" option (on by default), Restore per version, Esc back to Spaces.
 
+## Panel wording and feedback (round 2 of the UI review)
+
+- User-facing words: Save / Save all (engine command stays `snapshot`), Reopen fresh (engine `reset`), "N windows" (plural), "not open", "now" for the current version.
+- History entries carry a structured `event` ({kind: saveAll|save|saveNew|rename|swap|move|restore|merged, …}) worded by the panel from i18n; `action` stays as English fallback for older entries and the terminal.
+- Busy: the engine writes `$XDG_RUNTIME_DIR/spacekeeper-busy` ({cmd, args} while working, {} when idle); the bar shows an hourglass and the panel header says what is running. The service drops a job identical to one queued or running.
+- Monitors: `status` rows carry `block` and `monitorLabel` ("Built-in display" or the monitor description); with more than one monitor the panel shows a heading per monitor and refuses drops across monitors.
+- Rename: checked as you type (empty / number-like / taken), Enter only saves a valid name, clicking away saves a valid name.
+- Times follow the locale's short time format.
+
 ## Robustness
 
 - Saves are atomic: the old config is copied to a backup (nanosecond name, last 10 kept), the new one written beside it and renamed over, so the path never disappears.

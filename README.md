@@ -31,12 +31,12 @@ browser's "close all tabs?" dialog for you.
 
 1. Arrange your workspaces the way you like them: browser windows with the
    tabs you want, apps, Super+G groups.
-2. Click the Spacekeeper icon on the bar and press **Snapshot all**. Every
+2. Click the Spacekeeper icon on the bar and press **Save all**. Every
    workspace with windows becomes a space. Rename them with 󰏫 in the
    panel; "Workspace 6" becomes "Terminals".
 3. After a reboot, press **Open all** (or turn on `open_at_login`).
 
-The bar shows the name of the space you are on. In the panel:
+The bar shows the name of the space you are on (an hourglass while Spacekeeper is busy). With more than one monitor, the panel groups spaces under each monitor's name. In the panel:
 
 | | |
 |---|---|
@@ -46,9 +46,9 @@ The bar shows the name of the space you are on. In the panel:
 | Ctrl+↑/↓ | move the selected space up or down one place |
 | 󰏫 next to the name (or r) | rename: type, Enter to save, Esc to cancel |
 | *Workspace 8 · not saved* | a workspace with windows that isn't a space yet: 󰄀 saves it, 󰏫 names and saves it |
-| 󰑓 Reset | close that space's windows and open them again, with exactly the saved tabs |
-| 󰄀 Snapshot | save what is open on that space now |
-| Open all / Snapshot all / History | as it says; 󰈙 at the right opens the config file in your editor |
+| 󰑓 Reopen fresh (press twice) | close that space's windows and open them again, with exactly the saved tabs |
+| 󰆓 Save | remember what is open on that space now |
+| Open all / Save all / History | as it says; 󰈙 at the right opens the config file in your editor |
 
 ### History
 
@@ -76,11 +76,11 @@ Keyboard, everywhere in the panel:
 | ↑ / ↓ | move between rows, and down into the buttons at the bottom | move between the option and the versions |
 | ← / → | move between a row's actions (open, rename, reset, save) or the bottom buttons | |
 | Enter / Space | do the selected action | toggle the option, or restore |
-| r / s / x | rename / save (snapshot) / reset the selected space | |
+| r / s / x | rename / save / reopen fresh the selected space | |
 | Ctrl+↑ / ↓ | move the selected space up or down one place | |
 | Esc | close | back to Spaces |
 
-Reset and Restore ask for a second press ("Close & reopen?", "Restore?") before they do anything.
+Reopen fresh and Restore ask for a second press ("Close & reopen?", "Restore?") before they do anything.
 
 Right-click the bar icon to open the History.
 
@@ -124,15 +124,15 @@ Omarchy menu entries, in `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
 ```jsonc
 "spacekeeper": {"icon":"󰕰","label":"Spaces"},
 "spacekeeper.open": {"icon":"󰐊","label":"Open all spaces","action":"omarchy-shell spacekeeper upAll"},
-"spacekeeper.snapshot": {"icon":"󰄀","label":"Snapshot all spaces","action":"omarchy-shell spacekeeper snapshotAll"},
+"spacekeeper.snapshot": {"icon":"󰆓","label":"Save all spaces","action":"omarchy-shell spacekeeper snapshotAll"},
 "spacekeeper.panel": {"icon":"󰕰","label":"Show spaces","action":"omarchy-shell spacekeeper.panel open"},
 ```
 
 ## Config
 
-`~/.config/omarchy/spacekeeper.toml`. Snapshot writes it (keeping the last
+`~/.config/omarchy/spacekeeper.toml`. Saving writes it (keeping the last
 ten versions as `spacekeeper.toml.bak.<time>`), and it is plain TOML if you
-want to tidy it by hand. Snapshot and the panel's rename, move and swap
+want to tidy it by hand. Save and the panel's rename, move and swap
 rewrite the file: your settings and any extra keys are kept, comments are
 not.
 
@@ -168,7 +168,7 @@ pin = ['^Slack$']            # window classes that always open here
     new = true               # always start a fresh one (terminals)
 ```
 
-Snapshot saves the exact page you were on (a specific email or calendar
+Saving keeps the exact page you were on (a specific email or calendar
 week, say). Change those to home pages if you prefer.
 
 ## How it works
@@ -180,7 +180,7 @@ week, say). Change those to home pages if you prefer.
 - **Browsers**: each window is started with `--profile-directory` and
   `--new-window <tabs>`, so your existing profiles keep their logins.
   Chromium-based browsers only for now (Brave, Chromium, Chrome, Edge,
-  Vivaldi). Snapshot reads the tabs from the browser's own session file
+  Vivaldi). Saving reads the tabs from the browser's own session file
   (read only) and matches windows by their titles.
 - **Reset** never kills the browser: one browser process serves all your
   profiles and workspaces. It closes the space's windows and, if the

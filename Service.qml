@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import qs.Commons
+import qs.Commons as Commons
 
 // Spacekeeper service: keeps pinned apps on their space, optionally opens
 // every space once per login, and answers `omarchy-shell spacekeeper …`.
@@ -20,7 +21,9 @@ Item {
   property bool followPinned: true
   property bool openAtLogin: false
   property bool loginChecked: false
-  property var queue: []         // pending engine runs: [[args...], ...]
+  property var queue: []         // pending engine runs: [{ args, notify }, ...]
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
   property string lastOutput: ""
 
   // ------------------------------------------------------------ config
@@ -105,6 +108,11 @@ Item {
 
   // Runs one engine command at a time; notify = tell the user how it went.
   function run(args, notify) {
+    // The same action asked for again (a double click) while it is still
+    // waiting or running is not run twice.
+    var key = JSON.stringify(args)
+    if (runProc.running && JSON.stringify(runProc.args) === key) return "already running"
+    for (var i = 0; i < root.queue.length; i++) if (JSON.stringify(root.queue[i].args) === key) return "already queued"
     root.queue = root.queue.concat([{ args: args, notify: notify !== false }])
     if (!runProc.running) next()
     return "started"
@@ -173,7 +181,8 @@ Item {
         ? (err || lines[lines.length - 1]).replace(/^spacekeeper: /, "")
         : lines.filter(function(l) { return l.indexOf("  ") !== 0 }).slice(0, 6).join("\n")
       Quickshell.execDetached(["omarchy-notification-send", "-g", "󰕰",
-        failed ? "Spacekeeper: couldn't do that" : "Spacekeeper", summary || lines[0]])
+        failed ? strings.t("notify.failed", "Spacekeeper: couldn't do that") : strings.t("notify.title", "Spacekeeper"),
+        summary || lines[0]])
     }
     Qt.callLater(root.next)
   }

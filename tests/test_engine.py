@@ -228,6 +228,7 @@ class EngineTest(unittest.TestCase):
         self.run_cli("swap", "Alpha", "B")
         h = self.history()
         self.assertEqual([v["action"] for v in h], ["Swapped Alpha and B", "Renamed A → Alpha", "Earlier version"])
+        self.assertEqual(h[1]["event"], {"kind": "rename", "from": "A", "to": "Alpha"})
         self.assertEqual([x["name"] for x in h[2]["spaces"]], ["A", "B"])
 
     def test_restore_brings_back_a_version_and_can_be_undone(self):
@@ -275,6 +276,9 @@ class EngineTest(unittest.TestCase):
         h = self.history()
         self.assertEqual(len(h), 2, [v["action"] for v in h])  # now + the version before the burst
         self.assertTrue(h[0]["action"].startswith("3 changes: Moved A to 3"), h[0]["action"])
+        self.assertEqual(h[0]["event"]["kind"], "merged")
+        self.assertEqual(h[0]["event"]["count"], 3)
+        self.assertEqual(h[0]["event"]["first"], {"kind": "move", "name": "A", "to": 3})
 
     def test_unchanged_snapshot_adds_no_version(self):
         self.write(self.space("A", 1, "foot"))
@@ -301,8 +305,12 @@ class EngineTest(unittest.TestCase):
     def test_actions_signal_the_panel(self):
         self.write(self.space("A", 1, "foot"))
         self.use(FakeHyprland({1: ["foot"]}))
-        self.run_cli("status")
+        code, out, _ = self.run_cli("status")
         self.assertTrue(os.path.exists(os.path.join(self.tmp.name, "spacekeeper-changed")))
+        with open(os.path.join(self.tmp.name, "spacekeeper-busy")) as f:
+            self.assertEqual(json.load(f), {})
+        row = json.loads(out)["spaces"][0]
+        self.assertEqual((row["block"], row["monitorLabel"]), (0, "Built-in display"))
 
 
 if __name__ == "__main__":
