@@ -55,8 +55,8 @@ The bar shows the name of the space you are on (an hourglass while Spacekeeper i
 ### History
 
 Every snapshot, rename, move, swap, delete and restore saves the previous setup as
-a version (the last 10 are kept). Moves, swaps and renames made within a
-minute of each other count as one version, and a snapshot that changes
+a version (the last 30 are kept). Moves, swaps, renames and naming a newly saved
+space within a minute of each other count as one version, and a snapshot that changes
 nothing doesn't use one up. **History** in the panel lists the versions
 with the time, what produced each one and what restoring it would change
 ("Restoring: Work 4→3 · +Notes"); **Restore** (press twice) brings one back. Restoring saves the
@@ -134,7 +134,7 @@ Omarchy menu entries, in `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
 ## Config
 
 `~/.config/omarchy/spacekeeper.toml`. Saving writes it (keeping the last
-ten versions as `spacekeeper.toml.bak.<time>`), and it is plain TOML if you
+30 versions as `spacekeeper.toml.bak.<time>`), and it is plain TOML if you
 want to tidy it by hand. Save and the panel's rename, move, swap and delete
 rewrite the file: your settings and any extra keys are kept, comments are
 not.

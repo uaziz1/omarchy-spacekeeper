@@ -32,7 +32,7 @@ WAIT = 20          # seconds to wait for a window to appear
 POLL = 0.15        # seconds between client polls while waiting for a window
 SETTLE = 0.2       # brief settle after a new window appears
 BROWSER_COLD_SETTLE = 1.5  # seconds after cold-starting a browser before next launch of same browser
-KEEP_BACKUPS = 10
+KEEP_BACKUPS = 30
 
 # Chromium-family browsers share profiles, command line and session format.
 # class: the window class of a normal window; webapp: prefix of its --app windows.
@@ -270,7 +270,9 @@ def save(cfg, action="Saved", kind="other", event=None):
         except OSError:
             pass
     cur = h["current"]
-    merge = (exists and kind in MERGEABLE and cur.get("kind") in MERGEABLE
+    cur_event_kind = (cur.get("event") or {}).get("kind")
+    merge_save_rename = (kind == "rename" and cur.get("kind") == "snapshot" and cur_event_kind == "saveNew")
+    merge = (exists and ((kind in MERGEABLE and cur.get("kind") in MERGEABLE) or merge_save_rename)
              and len(cur.get("items") or []) < MERGE_MAX
              and time.time() - parse_iso(cur.get("time")) <= MERGE_SECONDS)
     if exists and not merge:
@@ -2234,7 +2236,41 @@ def _removed_windows(old_space, new_groups):
     return removed
 
 
-def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
+def recover_pins(cfg, name="", classes=()):
+    """Look through recent history backups for pin patterns belonging to a
+    deleted space (matched by space name or open window classes) that are not
+    currently claimed by any active space."""
+    active = {p for s in cfg["spaces"] for p in s.get("pin", [])}
+    name_low = (name or "").strip().lower()
+    cls_list = [c for c in classes if c]
+    found, seen = [], set()
+    for path in backups()[:10]:
+        try:
+            with open(path, "rb") as f:
+                raw = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        for s in raw.get("space", []):
+            pins_list = [str(p) for p in s.get("pin", []) if p]
+            if not pins_list:
+                continue
+            by_name = bool(name_low and str(s.get("name", "")).strip().lower() == name_low)
+            for p in pins_list:
+                if p in active or p in seen:
+                    continue
+                matched = by_name
+                if not matched and cls_list:
+                    try:
+                        matched = any(re.search(p, cls) for cls in cls_list)
+                    except re.error:
+                        matched = False
+                if matched:
+                    seen.add(p)
+                    found.append(p)
+    return found
+
+
+def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False, save_config=True):
     """Save what is open on the given spaces (and on the extra workspace ids).
     every=True is 'snapshot all': occupied workspaces no space covers become
     new spaces too. Returns the spaces it created."""
@@ -2472,10 +2508,13 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
             if groups:
                 if any(x["name"].lower() == name.lower() for x in cfg["spaces"]):
                     name += f" #{wid}"
-                new_space = {"name": name, "workspace": slot, "monitor": mon, "pin": [], "groups": groups}
+                carried = recover_pins(cfg, classes=[c.get("class", "") for c in wins])
+                new_space = {"name": name, "workspace": slot, "monitor": mon, "pin": carried, "groups": groups}
                 cfg["spaces"].append(new_space)
                 created.append(new_space)
                 print(f"{name}: new, {len(groups)} group(s)")
+                if carried:
+                    print(f"  - kept pin(s) from earlier setup: {', '.join(carried)}")
                 warn_repeated(name, groups)
             for x in skipped:
                 print(f"  - left out: {x}")
@@ -2483,6 +2522,8 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
 
     if print_only:
         print("\n" + dump(cfg))
+        return created
+    if not save_config:
         return created
     if every:
         action, event = "Saved all", {"kind": "saveAll"}
@@ -2524,6 +2565,10 @@ def rename(cfg, space, new):
     for g in space["groups"]:
         if g["name"] == old:
             g["name"] = new
+    carried = recover_pins(cfg, name=new)
+    if carried:
+        space["pin"] = list(space["pin"]) + carried
+        print(f"  - kept pin(s) from earlier '{new}': {', '.join(carried)}")
     save(cfg, f"Renamed {old} → {new}", "rename", {"kind": "rename", "from": old, "to": new})
     print(f"Renamed {old} to {new}")
 
@@ -2858,14 +2903,26 @@ def main():
         if len(args) < 2:
             die("usage: spacekeeper rename <space> <new name>")
         sp, wid = resolve(cfg, args[0])
-        check_name(cfg, " ".join(args[1:]), sp)  # before anything is saved
+        new_name = check_name(cfg, " ".join(args[1:]), sp)  # before anything is saved
         if sp is None:
-            # A workspace that isn't saved yet: save it first, then name it.
-            created = snapshot(cfg, [], extra_ids=[wid])
+            # A workspace that isn't saved yet: capture and name it in one version.
+            created = snapshot(cfg, [], extra_ids=[wid], save_config=False)
             if not created:
                 die(f"nothing on workspace {args[0]} to save")
             sp = created[0]
-        rename(cfg, sp, " ".join(args[1:]))
+            old = sp["name"]
+            sp["name"] = new_name
+            for g in sp["groups"]:
+                if g["name"] == old:
+                    g["name"] = new_name
+            carried = recover_pins(cfg, name=new_name)
+            if carried:
+                sp["pin"] = list(sp["pin"]) + carried
+                print(f"  - kept pin(s) from earlier '{new_name}': {', '.join(carried)}")
+            save(cfg, f"Saved {new_name}", "snapshot", {"kind": "saveNew", "names": [new_name]})
+            print(f"Saved workspace {sp['workspace']} as {new_name}")
+        else:
+            rename(cfg, sp, new_name)
     elif cmd in ("delete", "remove"):
         args = argv[1:]
         if len(args) != 1:

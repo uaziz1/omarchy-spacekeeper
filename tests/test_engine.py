@@ -571,7 +571,7 @@ class EngineTest(unittest.TestCase):
         self.write(self.space("A", 1, "foot"))
         self.use(FakeHyprland({1: ["foot"]}))
         self.sk.MERGE_SECONDS = -1  # every rename its own version
-        for i in range(14):
+        for i in range(self.sk.KEEP_BACKUPS + 4):
             self.run_cli("rename", "A" if i % 2 == 0 else "Alpha", "Alpha" if i % 2 == 0 else "A")
         h = self.history()
         self.assertEqual(len(h), 1 + self.sk.KEEP_BACKUPS)
@@ -1419,6 +1419,54 @@ class EngineTest(unittest.TestCase):
         m4 = self.sk.match_browser_windows(wins_ab, [("brave", "Work", sw_a), ("brave", "Work", sw_b)])
         self.assertEqual(m4["0x1"][2]["tabs"], sw_b["tabs"])
         self.assertEqual(m4["0x2"][2]["tabs"], sw_a["tabs"])
+
+    def test_delete_then_resave_carries_pins_and_merges_save_rename(self):
+        self._setup_fake_proc(
+            {100: {"argv": ["foot"]}, 101: {"argv": ["slack"]}},
+            executables={"foot", "slack"},
+        )
+        self.write(
+            self.space("Main", 1, "foot")
+            + "[[space]]\nname = 'Chat'\nworkspace = 2\npin = ['^Slack$', '^Discord$']\n\n"
+            + "  [[space.group]]\n  name = 'Chat'\n\n"
+            + "    [[space.group.window]]\n    app = 'slack'\n    class = '^Slack$'\n\n"
+        )
+        self._use_clients([
+            self._client("0x1", "foot", wid=1, pid=100),
+            self._client("0x2", "Slack", wid=2, pid=101),
+        ])
+        # Delete Chat -> pins are gone while deleted.
+        code, _, _ = self.run_cli("delete", "Chat")
+        self.assertEqual(code, 0)
+        h_after_delete = len(self.history())
+
+        # Save workspace 2 (Slack is open): carries '^Slack$' by class match!
+        code, out, _ = self.run_cli("snapshot", "#2")
+        self.assertEqual(code, 0)
+        self.assertIn("kept pin(s)", out)
+        ws2 = next(s for s in self.config()["space"] if s["workspace"] == 2)
+        self.assertEqual(ws2["pin"], ["^Slack$"])
+
+        # Rename 'Workspace 2' back to 'Chat' within 60s:
+        # 1) carries remaining '^Discord$' pin by name match without duplicating '^Slack$'
+        # 2) merges into the saveNew version instead of burning a second history slot.
+        code, _, _ = self.run_cli("rename", "Workspace 2", "Chat")
+        self.assertEqual(code, 0)
+        chat = next(s for s in self.config()["space"] if s["name"] == "Chat")
+        self.assertEqual(chat["pin"], ["^Slack$", "^Discord$"])
+        self.assertEqual(len(self.history()), h_after_delete + 1)
+
+        # Direct `rename #3 Comms` on an unsaved workspace writes only ONE version.
+        self._use_clients([
+            self._client("0x1", "foot", wid=1, pid=100),
+            self._client("0x2", "Slack", wid=2, pid=101),
+            self._client("0x3", "foot", wid=3, pid=100),
+        ])
+        before_n = len(self.history())
+        code, _, _ = self.run_cli("rename", "#3", "Comms")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.history()), before_n + 1)
+        self.assertEqual(self.history()[0]["event"], {"kind": "saveNew", "names": ["Comms"]})
 
 
 if __name__ == "__main__":

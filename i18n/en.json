@@ -19,7 +19,7 @@
   "row.notSaved": "not saved",
   "row.save": "Save it as a space (s)",
   "history.back": "Spacekeeper",
-  "history.empty": "No earlier versions yet. Every save, rename, move, swap and delete keeps one (the last 10 are kept).",
+  "history.empty": "No earlier versions yet. Every save, rename, move, swap and delete keeps one (the last 30 are kept).",
   "history.current": "now",
   "history.restore": "Restore",
   "footer.history": "History",
