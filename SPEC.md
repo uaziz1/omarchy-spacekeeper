@@ -24,7 +24,7 @@ Id `io.github.uaziz1.spacekeeper`, MIT, public on the Omarchy plugin marketplace
 | Engine | `bin/spacekeeper` (Python 3, standard library only) | `up`, `reset`, `snapshot`, `list`, `status --json`. Does all window work through `hyprctl`. |
 | Service | `service` (`Service.qml`) | Runs the engine, watches Hyprland for new windows and moves pinned ones, optional open-at-login, IPC target `spacekeeper`. |
 | Bar widget | `bar-widget` (`BarWidget.qml`) | Shows the current workspace's name (or all of them); click opens the panel. Separate from Omarchy's workspaces widget, which stays. |
-| Panel | from the bar widget | List of spaces: open / rename / reset / snapshot each, drag one onto another to swap their workspaces, snapshot all, open all, edit config. |
+| Panel | from the bar widget | List of spaces plus unsaved workspaces that have windows; open / rename / reset / snapshot each; drag ↕ (or Ctrl+↑/↓) to swap two workspaces; snapshot all, open all, edit config. |
 | Menu | user extension snippet | Omarchy menu → Spacekeeper entries (README gives the snippet; not written by the plugin). |
 
 Python is always present on Omarchy (uwsm depends on it). No other
@@ -87,6 +87,7 @@ pin = ["slack"]              # window classes (regex) that always open here
   workspace number; occupied workspaces no space covers become new
   `Workspace N` spaces (snapshot-all only). Unknown apps are saved from their
   command line with `new = true`.
+- **Unsaved workspaces**: `status` also lists occupied workspaces no space covers; `snapshot N` and `rename N name` save such a workspace as a new space, and `swap` accepts a bare workspace number.
 - **rename space name**: names are unique (case-insensitive); the group
   that carried the old name is renamed with it.
 - **swap space space**: the two spaces trade workspace numbers. Hyprland

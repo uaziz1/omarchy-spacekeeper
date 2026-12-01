@@ -10,7 +10,13 @@
   "row.snapshot": "Snapshot: save what is open on it now",
   "footer.openAll": "Open all",
   "footer.snapshotAll": "Snapshot all",
-  "footer.edit": "Edit",
-  "row.drag": "Drag onto another space to swap their workspaces",
-  "row.rename": "Rename"
+  "footer.edit": "Edit file",
+  "row.drag": "Drag onto another space to swap their workspaces (or Ctrl+↑/↓)",
+  "row.rename": "Rename (r)",
+  "panel.dragHint": "drag ↕ or Ctrl+↑↓ to swap",
+  "row.workspace": "Workspace %1",
+  "row.name": "Name it and save it as a space",
+  "row.namePlaceholder": "Name",
+  "row.notSaved": "not saved",
+  "row.save": "Save it as a space"
 }

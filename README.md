@@ -41,11 +41,14 @@ The bar shows the name of the space you are on. In the panel:
 | | |
 |---|---|
 | Click a space | go to it, and open it if it isn't open |
-| Drag a space by its number onto another | the two swap workspaces, open windows and all; nothing else moves |
-| 󰏫 Rename | type a new name, Enter to save, Esc to cancel |
+| Drag a space by ↕ onto another (or Ctrl+↑/↓) | the two swap workspaces, open windows and all; nothing else moves |
+| 󰏫 next to the name (or r) | rename: type, Enter to save, Esc to cancel |
+| *Workspace 8 · not saved* | a workspace with windows that isn't a space yet: 󰄀 saves it, 󰏫 names and saves it |
 | 󰑓 Reset | close that space's windows and open them again, with exactly the saved tabs |
 | 󰄀 Snapshot | save what is open on that space now |
-| Open all / Snapshot all / Edit | as it says; Edit opens the config in your editor |
+| Open all / Snapshot all / Edit file | as it says; Edit file opens the config in your editor |
+
+Keyboard: ↑/↓ to select, Enter to open, r to rename, Ctrl+↑/↓ to swap, Esc to close.
 
 Right-click the bar icon to snapshot everything.
 
@@ -64,7 +67,7 @@ omarchy-shell spacekeeper reset CC
 omarchy-shell spacekeeper snapshot CC
 omarchy-shell spacekeeper snapshotAll
 omarchy-shell spacekeeper rename CC "Client work"
-omarchy-shell spacekeeper swap CC Personal     # trade workspaces
+omarchy-shell spacekeeper swap CC Personal     # trade workspaces (a bare number works too)
 omarchy-shell spacekeeper.panel toggle       # the panel, e.g. for a key binding
 ```
 

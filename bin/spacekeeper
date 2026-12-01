@@ -5,8 +5,9 @@
   spacekeeper reset <space...>      close a space's windows and open it again
   spacekeeper snapshot [space...]   save what is open into the config
   spacekeeper snapshot --print      show what would be saved
-  spacekeeper rename <space> <name> give a space a new name
-  spacekeeper swap <space> <space>  trade two spaces' workspaces, open windows included
+  spacekeeper rename <space> <name> give a space a new name (a bare workspace
+                                    number saves that workspace as a space first)
+  spacekeeper swap <space> <space>  trade two workspaces, open windows included
   spacekeeper list                  spaces and how many windows they have open
   spacekeeper status --json         state for the bar widget and panel
   spacekeeper pins --json           pin rules and settings for the service
@@ -556,8 +557,10 @@ def proc_cmdline(pid):
         return ""
 
 
-def snapshot(cfg, spaces, print_only=False):
-    every = len(spaces) == len(cfg["spaces"])
+def snapshot(cfg, spaces, print_only=False, extra_ids=()):
+    """Returns the spaces it created."""
+    every = len(spaces) == len(cfg["spaces"]) and not extra_ids
+    created = []
     cl = clients()
     by_addr = {c["address"]: c for c in cl}
     rows = blocks()
@@ -673,25 +676,30 @@ def snapshot(cfg, spaces, print_only=False):
         for x in skipped:
             print(f"  - left out: {x}")
 
-    if every:
+    if every or extra_ids:
         for wid, wins in sorted(occupied.items()):
-            if wid in claimed.values():
+            if wid in claimed.values() or (extra_ids and wid not in extra_ids):
                 continue
             slot, mon = slot_and_monitor(wid)
             name = f"Workspace {slot}" + (f" ({mon})" if mon else "")
             groups, skipped = capture(wins, [], name)
             if groups:
-                cfg["spaces"].append({"name": name, "workspace": slot, "monitor": mon, "pin": [], "groups": groups})
-                print(f"{name}: new, {len(groups)} group(s). Rename it in the config.")
+                if any(x["name"].lower() == name.lower() for x in cfg["spaces"]):
+                    name += f" #{wid}"
+                new_space = {"name": name, "workspace": slot, "monitor": mon, "pin": [], "groups": groups}
+                cfg["spaces"].append(new_space)
+                created.append(new_space)
+                print(f"{name}: new, {len(groups)} group(s)")
             for x in skipped:
                 print(f"  - left out: {x}")
     cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"], rows), s["workspace"]))
 
     if print_only:
         print("\n" + dump(cfg))
-        return
+        return created
     backup = save(cfg)
     print(f"Saved {CONFIG}" + (f" (previous version: {os.path.basename(backup)})" if backup else ""))
+    return created
 
 
 def rename(cfg, space, new):
@@ -715,15 +723,16 @@ def renumber(src, dst):
 
 
 def swap(cfg, a, b):
-    """Trade two spaces' workspaces. Hyprland renumbers each workspace as a
-    whole, so open windows and their arrangement go with it."""
-    if a is b:
+    """Trade two workspaces. a and b are (space or None, workspace id): a
+    workspace that isn't saved as a space can take part too. Hyprland
+    renumbers each workspace as a whole, so open windows and their
+    arrangement go with it; only the spaces involved change number."""
+    (sa, ida), (sb, idb) = a, b
+    if ida == idb:
         return
-    ida, idb = ws_id(a), ws_id(b)
     if (ida - 1) // 10 != (idb - 1) // 10:
-        die("those spaces are on different monitors; swap spaces on the same monitor")
-    used = {c["workspace"]["id"] for c in clients()} | {
-        w.get("id") for w in json.loads(hypr("workspaces", "-j") or "[]")}
+        die("those are on different monitors; swap workspaces on the same monitor")
+    used = {w.get("id") for w in json.loads(hypr("workspaces", "-j") or "[]")}
     if ida in used and idb in used:
         parking = 99999
         renumber(idb, parking)
@@ -733,11 +742,38 @@ def swap(cfg, a, b):
         renumber(ida, idb)
     elif idb in used:
         renumber(idb, ida)
-    a["workspace"], b["workspace"] = b["workspace"], a["workspace"]
-    a["monitor"], b["monitor"] = b["monitor"], a["monitor"]
-    cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
-    save(cfg)
-    print(f"Swapped {a['name']} (now {a['workspace']}) and {b['name']} (now {b['workspace']})")
+    slot_a, slot_b = (ida - 1) % 10 + 1, (idb - 1) % 10 + 1
+    if sa:
+        sa["workspace"] = slot_b
+    if sb:
+        sb["workspace"] = slot_a
+    if sa or sb:
+        cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
+        save(cfg)
+    label = lambda sp, slot: sp["name"] if sp else f"workspace {slot}"
+    print(f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}")
+
+
+def resolve(cfg, arg):
+    """(space or None, workspace id) for a space name/number or a bare workspace number."""
+    m = [s for s in cfg["spaces"] if s["name"].lower() == arg.lower()] or \
+        [s for s in cfg["spaces"] if str(s["workspace"]) == arg]
+    if m:
+        return m[0], ws_id(m[0])
+    if arg.isdigit() and 1 <= int(arg) <= 10:
+        return None, default_block() * 10 + int(arg)
+    die(f"no space '{arg}'")
+
+
+def unsaved(cfg, cl):
+    """Workspaces with windows that no space covers: {id: window count}."""
+    taken = {ws_id(s) for s in cfg["spaces"]}
+    out = {}
+    for c in cl:
+        wid = c["workspace"]["id"]
+        if wid > 0 and wid not in taken:
+            out[wid] = out.get(wid, 0) + 1
+    return out
 
 
 def status(cfg):
@@ -747,7 +783,11 @@ def status(cfg):
         wid = ws_id(s)
         out.append({"name": s["name"], "workspace": s["workspace"], "id": wid, "monitor": s["monitor"],
                     "open": len(space_windows(s, wid, cl)), "windows": sum(len(g["windows"]) for g in s["groups"]),
-                    "pin": s["pin"]})
+                    "pin": s["pin"], "saved": True})
+    for wid, n in unsaved(cfg, cl).items():
+        out.append({"name": "", "workspace": (wid - 1) % 10 + 1, "id": wid, "monitor": "", "open": n,
+                    "windows": 0, "pin": [], "saved": False})
+    out.sort(key=lambda x: x["id"])
     return {"config": CONFIG, "exists": os.path.exists(CONFIG), "settings": cfg["settings"], "spaces": out}
 
 
@@ -796,19 +836,33 @@ def main():
             die("say which space: spacekeeper reset <space>")
         reset(cfg, find(cfg, rest))
     elif cmd == "snapshot":
-        snapshot(cfg, find(cfg, rest), print_only="--print" in argv)
+        targets = [resolve(cfg, a) for a in rest]
+        spaces = [sp for sp, _ in targets if sp] if rest else find(cfg, [])
+        extra = [wid for sp, wid in targets if sp is None]
+        if rest and not spaces and not extra:
+            die("nothing to snapshot")
+        snapshot(cfg, spaces, print_only="--print" in argv, extra_ids=extra)
     elif cmd == "rename":
         args = [a for a in argv[1:]]
         if len(args) < 2:
             die("usage: spacekeeper rename <space> <new name>")
-        rename(cfg, find(cfg, [args[0]])[0], " ".join(args[1:]))
+        sp, wid = resolve(cfg, args[0])
+        if sp is None:
+            # A workspace that isn't saved yet: save it first, then name it.
+            created = snapshot(cfg, [], extra_ids=[wid])
+            if not created:
+                die(f"nothing on workspace {args[0]} to save")
+            sp = created[0]
+        rename(cfg, sp, " ".join(args[1:]))
     elif cmd == "swap":
         if len(rest) != 2:
             die("usage: spacekeeper swap <space> <space>")
-        a, b = find(cfg, rest)
-        swap(cfg, a, b)
+        swap(cfg, resolve(cfg, rest[0]), resolve(cfg, rest[1]))
     elif cmd == "list":
         for s in status(cfg)["spaces"]:
+            if not s["saved"]:
+                print(f"{s['workspace']:>2}  {'(not saved)':<16} {s['open']} window(s)")
+                continue
             print(f"{s['workspace']:>2}  {s['name']:<16} {s['open']} of its windows open" + (f"  (pinned: {', '.join(s['pin'])})" if s["pin"] else ""))
     elif cmd == "status":
         print(json.dumps(status(cfg)))

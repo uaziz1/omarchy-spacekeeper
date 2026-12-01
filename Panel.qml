@@ -7,7 +7,8 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Spacekeeper bar widget: shows the name of the space on this monitor's
-// active workspace; click opens the list of spaces.
+// active workspace; click opens the list of spaces. The list also shows
+// workspaces with windows that aren't saved as a space yet.
 Panel {
   id: root
   moduleName: "io.github.uaziz1.spacekeeper"
@@ -16,11 +17,15 @@ Panel {
   readonly property string engine: String(Qt.resolvedUrl("bin/spacekeeper")).replace(/^file:\/\//, "")
   readonly property string configPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/spacekeeper.toml"
 
-  property var spaces: []        // from `spacekeeper status`
+  property var spaces: []        // from `spacekeeper status`: saved spaces and unsaved workspaces
   property bool configExists: false
   property int cursor: 0
   property bool cursorActive: false
   property int editing: -1       // row whose name is being edited
+  property real renamedAt: 0     // the Enter that saves a name must not also open the space
+
+  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+  readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -32,7 +37,7 @@ Panel {
   }
   readonly property int activeId: monitor && monitor.activeWorkspace ? monitor.activeWorkspace.id : -1
   readonly property string currentName: {
-    for (var i = 0; i < spaces.length; i++) if (spaces[i].id === activeId) return String(spaces[i].name)
+    for (var i = 0; i < spaces.length; i++) if (spaces[i].saved && spaces[i].id === activeId) return String(spaces[i].name)
     return ""
   }
 
@@ -72,19 +77,26 @@ Panel {
     if (opened) { refresh(); cursorActive = false; cursor = Math.max(0, indexOfActive()) }
   }
 
-  // Window counts only matter while the panel is up.
+  // Window counts and unsaved workspaces follow Hyprland while the panel is up.
   Connections {
     target: Hyprland
     function onRawEvent(event) {
       if (!root.opened || !event) return
       var name = String(event.name)
-      if (name === "openwindow" || name === "closewindow" || name === "movewindowv2") refreshLater.restart()
+      if (name === "openwindow" || name === "closewindow" || name === "movewindowv2"
+          || name === "createworkspacev2" || name === "destroyworkspacev2") refreshLater.restart()
     }
   }
 
   function indexOfActive() {
     for (var i = 0; i < spaces.length; i++) if (spaces[i].id === activeId) return i
     return -1
+  }
+
+  // How the engine finds a row: a space by name, an unsaved workspace by number.
+  function keyOf(space) { return space.saved ? String(space.name) : String(space.workspace) }
+  function titleOf(space) {
+    return space.saved ? String(space.name) : strings.t("row.workspace", "Workspace %1").arg(space.workspace)
   }
 
   // ---------------------------------------------------------- actions
@@ -97,21 +109,33 @@ Panel {
   function openSpace(space) {
     root.close()
     Quickshell.execDetached(["hyprctl", "dispatch", "hl.dsp.focus({ workspace = \"" + Number(space.id) + "\" })"])
-    if (space.open === 0) service(["up", String(space.name)])
+    if (space.saved && space.open === 0) service(["up", keyOf(space)])
   }
 
-  function resetSpace(space) { root.close(); service(["reset", String(space.name)]) }
-  function snapshotSpace(space) { service(["snapshot", String(space.name)]); refreshLater.restart() }
+  function resetSpace(space) { root.close(); service(["reset", keyOf(space)]) }
+  function snapshotSpace(space) { service(["snapshot", keyOf(space)]); refreshLater.restart() }
+
+  function startRename(index) { root.editing = root.editing === index ? -1 : index }
   function finishRename(space, name) {
     root.editing = -1
+    root.renamedAt = Date.now()
     var clean = String(name || "").trim()
-    if (clean === "" || clean === String(space.name)) return
-    service(["rename", String(space.name), clean])
+    if (clean === "" || (space.saved && clean === String(space.name))) return
+    service(["rename", keyOf(space), clean])
   }
 
-  // Dropping one space on another trades their workspaces; nothing else moves.
+  // Dropping one row on another trades their workspaces; nothing else moves.
   function swapSpaces(dragged, target) {
-    service(["swap", String(dragged.name), String(target.name)])
+    service(["swap", keyOf(dragged), keyOf(target)])
+  }
+
+  // Ctrl+Up/Down: swap the selected row with the one above or below.
+  function swapWithNeighbour(dy) {
+    if (!root.cursorActive) { root.cursorActive = true; return }
+    var other = root.cursor + dy
+    if (other < 0 || other >= root.spaces.length) return
+    root.swapSpaces(root.spaces[root.cursor], root.spaces[other])
+    root.cursor = other
   }
 
   function openAll() { root.close(); service(["upAll"]) }
@@ -122,6 +146,11 @@ Panel {
     if (spaces.length === 0) return
     if (!cursorActive) { cursorActive = true; return }
     cursor = Math.max(0, Math.min(spaces.length - 1, cursor + delta))
+  }
+
+  function activateCursor() {
+    if (root.editing >= 0 || Date.now() - root.renamedAt < 500) return
+    if (root.cursorActive && root.spaces[root.cursor]) root.openSpace(root.spaces[root.cursor])
   }
 
   // -------------------------------------------------------------- bar
@@ -147,7 +176,7 @@ Panel {
 
   TextMetrics {
     id: labelMetrics
-    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+    font.family: root.fontFamily
     font.pixelSize: Style.font.body
     text: root.currentName
   }
@@ -161,15 +190,20 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(420))
+    contentWidth: panel.fittedContentWidth(Style.space(430))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
       anchors.fill: parent
       implicitHeight: column.implicitHeight
+      // While a name is being typed every key goes to the text field.
+      blocked: root.editing >= 0
+      reorderable: true
       onMoveRequested: function(dx, dy) { if (dy !== 0) root.moveCursor(dy) }
-      onActivateRequested: if (root.cursorActive && root.spaces[root.cursor]) root.openSpace(root.spaces[root.cursor])
-      onCloseRequested: root.close()
+      onReorderRequested: function(dy) { root.swapWithNeighbour(dy) }
+      onTextKey: function(text, modifiers) { if (text === "r" && root.cursorActive) root.startRename(root.cursor) }
+      onActivateRequested: root.activateCursor()
+      onCloseRequested: if (root.editing >= 0) root.editing = -1; else root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
       Column {
@@ -179,10 +213,26 @@ Panel {
         anchors.top: parent.top
         spacing: Style.space(10)
 
-        PanelSectionHeader {
-          text: strings.t("panel.title", "Spaces")
-          foreground: root.bar.foreground
-          fontFamily: root.bar.fontFamily
+        Item {
+          width: parent.width
+          implicitHeight: header.implicitHeight
+
+          PanelSectionHeader {
+            id: header
+            anchors.left: parent.left
+            text: strings.t("panel.title", "Spaces")
+            foreground: root.fg
+            fontFamily: root.fontFamily
+          }
+
+          PlainLabel {
+            anchors.right: parent.right
+            anchors.verticalCenter: header.verticalCenter
+            visible: root.spaces.length > 1
+            opacity: 0.5
+            font.pixelSize: Style.font.caption
+            text: strings.t("panel.dragHint", "drag ↕ or Ctrl+↑↓ to swap")
+          }
         }
 
         PlainLabel {
@@ -195,21 +245,23 @@ Panel {
 
         Column {
           width: parent.width
-          spacing: Style.space(4)
+          spacing: Style.space(2)
 
           Repeater {
             model: root.spaces
 
-            // A row is a drop target; its tile can be dragged by the number
-            // onto another row, and the two spaces swap workspaces.
+            // A row is a drop target; its tile is dragged by the handle onto
+            // another row, and the two swap workspaces.
             Item {
               id: row
               required property var modelData
               required property int index
+              readonly property bool saved: modelData.saved === true
               readonly property bool here: modelData.id === root.activeId
               readonly property bool editing: root.editing === index
+              readonly property bool hot: rowMouse.containsMouse || (root.cursorActive && root.cursor === index)
               width: parent.width
-              implicitHeight: openButton.implicitHeight
+              implicitHeight: Style.space(36)
               z: grip.drag.active ? 10 : 0
 
               DropArea {
@@ -217,18 +269,9 @@ Panel {
                 anchors.fill: parent
                 keys: ["spacekeeper-space"]
                 onDropped: function(event) {
-                  if (event.source && event.source.space && event.source.space.name !== row.modelData.name)
-                    root.swapSpaces(event.source.space, row.modelData)
+                  var source = event.source ? event.source.space : null
+                  if (source && source.id !== row.modelData.id) root.swapSpaces(source, row.modelData)
                 }
-              }
-
-              Rectangle {
-                anchors.fill: parent
-                radius: Style.cornerRadius
-                visible: drop.containsDrag && !grip.drag.active
-                color: "transparent"
-                border.width: Math.max(1, Style.space(2))
-                border.color: Commons.Color.accent
               }
 
               Item {
@@ -236,25 +279,48 @@ Panel {
                 property var space: row.modelData
                 width: row.width
                 height: row.height
-                opacity: grip.drag.active ? 0.85 : 1
                 Drag.active: grip.drag.active
                 Drag.source: tile
                 Drag.keys: ["spacekeeper-space"]
                 Drag.hotSpot.x: width / 2
                 Drag.hotSpot.y: height / 2
 
+                Rectangle {
+                  anchors.fill: parent
+                  radius: Style.cornerRadius
+                  color: grip.drag.active ? Commons.Color.popups.background
+                    : row.here ? Style.selectedFillFor(root.fg, Commons.Color.accent)
+                    : row.hot ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+                  border.width: drop.containsDrag && !grip.drag.active ? Math.max(1, Style.space(2)) : 0
+                  border.color: Commons.Color.accent
+                }
+
+                // The whole row opens the space; controls on top take their own clicks.
+                MouseArea {
+                  id: rowMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  enabled: !row.editing
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.openSpace(row.modelData)
+                  onEntered: { root.cursorActive = true; root.cursor = row.index }
+                }
+
                 PlainLabel {
-                  id: number
+                  id: handle
                   anchors.left: parent.left
+                  anchors.leftMargin: Style.space(4)
                   anchors.verticalCenter: parent.verticalCenter
-                  width: Style.space(34)
+                  width: Style.space(22)
                   horizontalAlignment: Text.AlignHCenter
-                  text: grip.containsMouse || grip.drag.active ? "󰇛" : String(row.modelData.workspace)
-                  opacity: grip.containsMouse || grip.drag.active ? 1 : 0.7
+                  text: "↕"
+                  font.pixelSize: Style.font.title
+                  opacity: grip.containsMouse || grip.drag.active ? 1 : 0.55
 
                   MouseArea {
                     id: grip
                     anchors.fill: parent
+                    anchors.margins: -Style.space(4)
                     hoverEnabled: true
                     cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     drag.target: tile
@@ -267,88 +333,110 @@ Panel {
 
                   PanelToolTip {
                     visible: grip.containsMouse && !grip.drag.active
-                    text: strings.t("row.drag", "Drag onto another space to swap their workspaces")
+                    text: strings.t("row.drag", "Drag onto another space to swap their workspaces (or Ctrl+↑/↓)")
                   }
                 }
 
-                Button {
-                  id: openButton
+                PlainLabel {
+                  id: number
+                  anchors.left: handle.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Style.space(22)
+                  horizontalAlignment: Text.AlignHCenter
+                  opacity: 0.7
+                  text: String(row.modelData.workspace)
+                }
+
+                // Name, with the rename button right after it.
+                PlainLabel {
+                  id: nameLabel
                   visible: !row.editing
                   anchors.left: number.right
-                  anchors.right: actions.left
-                  anchors.rightMargin: Style.space(6)
-                  leftAlign: true
-                  text: row.modelData.name
-                  foreground: root.bar.foreground
-                  fontFamily: root.bar.fontFamily
-                  fontSize: Style.font.bodySmall
-                  active: row.here
-                  hasCursor: root.cursorActive && root.cursor === row.index
-                  tooltipText: row.modelData.open > 0
-                    ? strings.t("row.goTo", "Go to this space")
-                    : strings.t("row.open", "Open this space")
-                  onClicked: root.openSpace(row.modelData)
-                  onHovered: function(h) { if (h) { root.cursorActive = true; root.cursor = row.index } }
+                  anchors.leftMargin: Style.space(8)
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Math.min(implicitWidth, actions.x - x - pencil.width - Style.space(12))
+                  elide: Text.ElideRight
+                  font.pixelSize: Style.font.body
+                  font.italic: !row.saved
+                  opacity: row.saved ? 1 : 0.65
+                  text: root.titleOf(row.modelData)
+                }
+
+                Button {
+                  id: pencil
+                  visible: !row.editing
+                  anchors.left: nameLabel.right
+                  anchors.leftMargin: Style.space(2)
+                  anchors.verticalCenter: parent.verticalCenter
+                  iconText: "󰏫"
+                  iconSize: Style.font.bodySmall
+                  opacity: row.hot ? 0.9 : 0.4
+                  tooltipText: row.saved ? strings.t("row.rename", "Rename (r)") : strings.t("row.name", "Name it and save it as a space")
+                  foreground: root.fg
+                  fontFamily: root.fontFamily
+                  onClicked: root.startRename(row.index)
                 }
 
                 TextField {
                   id: nameField
                   visible: row.editing
                   anchors.left: number.right
+                  anchors.leftMargin: Style.space(4)
                   anchors.right: actions.left
                   anchors.rightMargin: Style.space(6)
                   anchors.verticalCenter: parent.verticalCenter
-                  foreground: root.bar.foreground
+                  foreground: root.fg
                   font.pixelSize: Style.font.bodySmall
                   verticalPadding: Style.space(3)
                   maximumLength: 40
+                  placeholderText: strings.t("row.namePlaceholder", "Name")
                   onVisibleChanged: if (visible) {
-                    text = row.modelData.name
+                    text = row.saved ? String(row.modelData.name) : ""
                     selectAll()
                     forceActiveFocus()
                   }
-                  onAccepted: root.finishRename(row.modelData, text)
-                  Keys.onEscapePressed: function(event) { root.editing = -1; event.accepted = true }
+                  // Enter saves the name and stops here, so it doesn't open the space.
+                  Keys.onReturnPressed: function(event) { event.accepted = true; root.finishRename(row.modelData, text) }
+                  Keys.onEnterPressed: function(event) { event.accepted = true; root.finishRename(row.modelData, text) }
+                  Keys.onEscapePressed: function(event) { event.accepted = true; root.editing = -1 }
                   onActiveFocusChanged: if (!activeFocus && row.editing) root.editing = -1
                 }
 
                 Row {
                   id: actions
                   anchors.right: parent.right
+                  anchors.rightMargin: Style.space(2)
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(2)
 
                   PlainLabel {
                     anchors.verticalCenter: parent.verticalCenter
-                    opacity: row.modelData.open > 0 ? 0.8 : 0.4
+                    opacity: row.saved ? (row.modelData.open > 0 ? 0.8 : 0.4) : 0.65
                     font.pixelSize: Style.font.caption
-                    text: row.modelData.open > 0
-                      ? strings.t("row.openCount", "%1 open").arg(Commons.I18n.formatNumber(row.modelData.open))
-                      : strings.t("row.closed", "closed")
+                    font.italic: !row.saved
+                    text: !row.saved ? strings.t("row.notSaved", "not saved")
+                      : row.modelData.open > 0
+                        ? strings.t("row.openCount", "%1 open").arg(Commons.I18n.formatNumber(row.modelData.open))
+                        : strings.t("row.closed", "closed")
                     rightPadding: Style.space(4)
                   }
 
                   Button {
-                    iconText: "󰏫"
-                    tooltipText: strings.t("row.rename", "Rename")
-                    foreground: root.bar.foreground
-                    fontFamily: root.bar.fontFamily
-                    onClicked: root.editing = row.editing ? -1 : row.index
-                  }
-
-                  Button {
+                    visible: row.saved
                     iconText: "󰑓"
                     tooltipText: strings.t("row.reset", "Reset: close its windows and open them again")
-                    foreground: root.bar.foreground
-                    fontFamily: root.bar.fontFamily
+                    foreground: root.fg
+                    fontFamily: root.fontFamily
                     onClicked: root.resetSpace(row.modelData)
                   }
 
                   Button {
                     iconText: "󰄀"
-                    tooltipText: strings.t("row.snapshot", "Snapshot: save what is open on it now")
-                    foreground: root.bar.foreground
-                    fontFamily: root.bar.fontFamily
+                    tooltipText: row.saved
+                      ? strings.t("row.snapshot", "Snapshot: save what is open on it now")
+                      : strings.t("row.save", "Save it as a space")
+                    foreground: root.fg
+                    fontFamily: root.fontFamily
                     onClicked: root.snapshotSpace(row.modelData)
                   }
                 }
@@ -357,7 +445,7 @@ Panel {
           }
         }
 
-        PanelSeparator { foreground: root.bar.foreground }
+        PanelSeparator { foreground: root.fg }
 
         Row {
           id: footer
@@ -367,12 +455,12 @@ Panel {
 
           Button {
             width: footer.cell
-            enabled: root.spaces.length > 0
+            enabled: root.configExists
             iconText: "󰐊"
             text: strings.t("footer.openAll", "Open all")
             bordered: true
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
+            foreground: root.fg
+            fontFamily: root.fontFamily
             fontSize: Style.font.bodySmall
             onClicked: root.openAll()
           }
@@ -381,19 +469,19 @@ Panel {
             iconText: "󰄀"
             text: strings.t("footer.snapshotAll", "Snapshot all")
             bordered: true
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
+            foreground: root.fg
+            fontFamily: root.fontFamily
             fontSize: Style.font.bodySmall
             onClicked: root.snapshotAll()
           }
           Button {
             width: footer.cell
             enabled: root.configExists
-            iconText: "󰏫"
-            text: strings.t("footer.edit", "Edit")
+            iconText: "󰈙"
+            text: strings.t("footer.edit", "Edit file")
             bordered: true
-            foreground: root.bar.foreground
-            fontFamily: root.bar.fontFamily
+            foreground: root.fg
+            fontFamily: root.fontFamily
             fontSize: Style.font.bodySmall
             onClicked: root.editConfig()
           }
@@ -404,8 +492,8 @@ Panel {
 
   component PlainLabel: Text {
     textFormat: Text.PlainText
-    color: root.bar ? root.bar.foreground : Commons.Color.foreground
-    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+    color: root.fg
+    font.family: root.fontFamily
     font.pixelSize: Style.font.bodySmall
   }
 }
