@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.uaziz1.spacekeeper",
+  "name": "Spacekeeper",
+  "version": "0.1.0",
+  "author": "Umair Aziz",
+  "description": "Named workspaces that remember their windows: browser profiles with exact tabs, Super+G groups and apps. Open them all after a reboot, and pinned apps always land on their own workspace.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Spacekeeper",
+    "description": "Name of the current space; click for the list of spaces.",
+    "category": "Compositor",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/uaziz1/omarchy-spacekeeper"
+}

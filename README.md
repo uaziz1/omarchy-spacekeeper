@@ -1,0 +1,182 @@
+# Spacekeeper
+
+Named workspaces that remember their windows.
+
+Give each Hyprland workspace a job (Work, Personal, a client, Social) and
+Spacekeeper remembers what belongs there: which browser profile with which
+tabs, which apps, and how the windows are grouped with **Super+G**. After a
+reboot, one click opens all of it, each on its own workspace. Apps you pin
+always land on their space, wherever you launch them from.
+
+![The Spacekeeper panel: a list of spaces with open, reset and snapshot buttons](preview.png)
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/uaziz1/omarchy-spacekeeper.git --enable
+```
+
+Then put the widget on the bar next to the workspace numbers:
+
+```bash
+omarchy bar move io.github.uaziz1.spacekeeper --after omarchy.workspaces
+```
+
+Requirements: Omarchy with the Quickshell shell and Hyprland's Lua config
+(Omarchy 4.5+). Python 3 comes with Omarchy; nothing else is needed.
+Optional: `wtype` (`omarchy pkg add wtype`), so a reset can confirm a
+browser's "close all tabs?" dialog for you.
+
+## Use
+
+1. Arrange your workspaces the way you like them: browser windows with the
+   tabs you want, apps, Super+G groups.
+2. Click the Spacekeeper icon on the bar and press **Snapshot all**. Every
+   workspace with windows becomes a space. Rename them in the config
+   (**Edit**); "Workspace 6" becomes "Terminals".
+3. After a reboot, press **Open all** (or turn on `open_at_login`).
+
+The bar shows the name of the space you are on. In the panel:
+
+| | |
+|---|---|
+| Click a space | go to it, and open it if it isn't open |
+| 󰑓 Reset | close that space's windows and open them again, with exactly the saved tabs |
+| 󰄀 Snapshot | save what is open on that space now |
+| Open all / Snapshot all / Edit | as it says; Edit opens the config in your editor |
+
+Right-click the bar icon to snapshot everything.
+
+### Pinning
+
+Add window classes to a space's `pin` list and they always open there, and
+take you there (set `follow_pinned = false` to stay where you are). Find a
+window's class with `hyprctl activewindow`.
+
+### Commands
+
+```bash
+omarchy-shell spacekeeper upAll              # open every space
+omarchy-shell spacekeeper up CC              # open one space (name or number)
+omarchy-shell spacekeeper reset CC
+omarchy-shell spacekeeper snapshot CC
+omarchy-shell spacekeeper snapshotAll
+omarchy-shell spacekeeper.panel toggle       # the panel, e.g. for a key binding
+```
+
+The engine also runs on its own, with readable output and a dry run:
+
+```bash
+alias spacekeeper=~/.config/omarchy/plugins/io.github.uaziz1.spacekeeper/bin/spacekeeper
+spacekeeper list
+spacekeeper snapshot --print
+```
+
+A key for the panel, in `~/.config/hypr/bindings.lua` (pick a free key; check with
+`omarchy menu keybindings --print`):
+
+```lua
+o.bind("SUPER + CTRL + P", "Spacekeeper", "omarchy-shell spacekeeper.panel toggle")
+```
+
+Omarchy menu entries, in `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
+
+```jsonc
+"spacekeeper": {"icon":"󰕰","label":"Spaces"},
+"spacekeeper.open": {"icon":"󰐊","label":"Open all spaces","action":"omarchy-shell spacekeeper upAll"},
+"spacekeeper.snapshot": {"icon":"󰄀","label":"Snapshot all spaces","action":"omarchy-shell spacekeeper snapshotAll"},
+"spacekeeper.panel": {"icon":"󰕰","label":"Show spaces","action":"omarchy-shell spacekeeper.panel open"},
+```
+
+## Config
+
+`~/.config/omarchy/spacekeeper.toml`. Snapshot writes it (keeping the last
+ten versions as `spacekeeper.toml.bak.<time>`), and it is plain TOML if you
+want to tidy it by hand:
+
+```toml
+[settings]
+open_at_login = false        # open every space when you log in
+follow_pinned = true         # a pinned app takes you to its space
+
+[[space]]
+name = 'Work'
+workspace = 2                # workspace number on its monitor (1-10)
+monitor = ''                 # optional: monitor name or description
+pin = ['^Slack$']            # window classes that always open here
+
+  [[space.group]]            # one Super+G group; its windows become tabs
+  name = 'Work'
+
+    [[space.group.window]]
+    browser = 'brave'        # brave, chromium, chrome, edge or vivaldi
+    profile = 'Work'         # the profile's name in the browser
+    tabs = [
+      'https://mail.google.com/',
+      'https://calendar.google.com/',
+    ]
+
+    [[space.group.window]]
+    app = 'slack'            # command that starts it
+    class = '^Slack$'        # its window class (regex)
+
+    [[space.group.window]]
+    app = 'foot'
+    class = '^foot$'
+    new = true               # always start a fresh one (terminals)
+```
+
+Snapshot saves the exact page you were on (a specific email or calendar
+week, say). Change those to home pages if you prefer.
+
+## How it works
+
+- **Opening a space**: Spacekeeper goes to the workspace, starts each window
+  in turn and groups them, in the config's order. A space with any of its
+  windows already open is left alone, and an app that is already running
+  elsewhere is moved there rather than started twice (unless `new = true`).
+- **Browsers**: each window is started with `--profile-directory` and
+  `--new-window <tabs>`, so your existing profiles keep their logins.
+  Chromium-based browsers only for now (Brave, Chromium, Chrome, Edge,
+  Vivaldi). Snapshot reads the tabs from the browser's own session file
+  (read only) and matches windows by their titles.
+- **Reset** never kills the browser: one browser process serves all your
+  profiles and workspaces. It closes the space's windows and, if the
+  browser asks "close all tabs?", confirms with Enter (with `wtype`) or
+  waits for you.
+- **Pinning** is done by the plugin's service watching for new windows;
+  Spacekeeper does not edit your Hyprland config. A pinned window can show
+  for a moment where it was launched before it moves.
+- **Monitors**: workspace numbers follow Omarchy's per-monitor numbering, so
+  `workspace = 2` is the second workspace on that space's monitor.
+
+Nothing is sent anywhere. Spacekeeper reads Hyprland's window list, your
+browser's local session files and its own config.
+
+Compared with *Workspace Presets*: that plugin sets window limits and tiling
+layouts per workspace and restores apps by position. Spacekeeper is about
+what is on a workspace: named spaces, browser profiles with exact tabs,
+window groups, and pinning.
+
+## Limits
+
+- Firefox isn't supported yet.
+- A terminal comes back empty: Spacekeeper can start it, not restore what
+  was running in it.
+- Split sizes aren't saved; the workspace's layout arranges the groups.
+- Links clicked in other apps open in your default browser profile, which
+  may be on another workspace.
+
+## Remove
+
+```bash
+omarchy plugin remove io.github.uaziz1.spacekeeper
+```
+
+Your config stays in `~/.config/omarchy/spacekeeper.toml`; delete it (and
+its `.bak` files) if you don't want it. Remove any key binding or menu
+entries you added.
+
+## License
+
+MIT

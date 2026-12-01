@@ -7,12 +7,13 @@
   spacekeeper snapshot --print      show what would be saved
   spacekeeper list                  spaces and how many windows they have open
   spacekeeper status --json         state for the bar widget and panel
-  spacekeeper pins --json           pin rules for the service
+  spacekeeper pins --json           pin rules and settings for the service
+  spacekeeper up --once-per-session open everything once per Hyprland session (login)
 
 A space is named by its name (any case) or its workspace number.
 Config: ~/.config/omarchy/spacekeeper.toml
 """
-import difflib, glob, json, os, re, shlex, struct, subprocess, sys, time, tomllib
+import difflib, fcntl, glob, json, os, re, shlex, struct, subprocess, sys, time, tomllib
 
 HOME = os.path.expanduser("~")
 CONFIG = os.environ.get("SPACEKEEPER_CONFIG") or os.path.join(
@@ -364,9 +365,11 @@ def strip_suffix(title):
 
 
 def match_browser_windows(hypr_wins, candidates):
-    """hypr_wins: Hyprland clients; candidates: [(browser, profile name, session window)]."""
+    """hypr_wins: Hyprland clients; candidates: [(browser, profile name, session window)].
+    Passes: active tab title exact, then fuzzy title, then a title that is part
+    of a tab's URL (pages still loading show their address as the title)."""
     used, out = set(), {}
-    for exact in (True, False):
+    for mode in ("exact", "fuzzy", "url"):
         for c in hypr_wins:
             if c["address"] in out:
                 continue
@@ -375,13 +378,15 @@ def match_browser_windows(hypr_wins, candidates):
             for i, (bname, prof, sw) in enumerate(candidates):
                 if i in used or BROWSERS[bname]["class"] != c["class"]:
                     continue
-                if exact:
+                if mode == "exact":
                     s = 1.0 if sw["active"] == want else 0.0
-                else:
+                elif mode == "fuzzy":
                     s = max((difflib.SequenceMatcher(None, _norm(t), _norm(want)).ratio() for t in sw["titles"]), default=0)
+                else:
+                    s = 1.0 if len(want) >= 4 and any(want.lower() in u.lower() for u in sw["tabs"]) else 0.0
                 if s > score:
                     best, score = i, s
-            if best is not None and score >= (1.0 if exact else 0.6):
+            if best is not None and score >= (0.6 if mode == "fuzzy" else 1.0):
                 used.add(best)
                 out[c["address"]] = candidates[best]
     return out
@@ -654,6 +659,12 @@ def snapshot(cfg, spaces, print_only=False):
             print(f"{s['name']}: none of its windows are open, kept as it was")
             continue
         groups, skipped = capture(occupied[wid], [g["name"] for g in s["groups"]], s["name"])
+        if any(x.startswith("browser window") for x in skipped):
+            # Never lose a browser window's tabs because its session wasn't readable.
+            print(f"{s['name']}: kept as it was, a browser window could not be read:")
+            for x in skipped:
+                print(f"  - {x}")
+            continue
         if groups:
             s["groups"] = groups
             print(f"{s['name']} (workspace {s['workspace']}): {len(groups)} group(s), {sum(len(g['windows']) for g in groups)} window(s)")
@@ -693,7 +704,23 @@ def status(cfg):
 
 
 def pins(cfg):
-    return [{"pattern": p, "id": ws_id(s), "space": s["name"]} for s in cfg["spaces"] for p in s["pin"]]
+    return {"settings": {"open_at_login": False, "follow_pinned": True, **cfg["settings"]},
+            "pins": [{"pattern": p, "id": ws_id(s), "space": s["name"]} for s in cfg["spaces"] for p in s["pin"]]}
+
+
+def runtime_file(name):
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return os.path.join(base, f"spacekeeper-{name}")
+
+
+def lock():
+    """One window-moving run at a time (the panel and the service share the engine)."""
+    f = open(runtime_file("lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        die("busy: another Spacekeeper action is still running", 2)
+    return f
 
 
 def main():
@@ -704,6 +731,12 @@ def main():
         print(__doc__.strip())
         return
     cfg = load()
+    held = lock() if cmd in ("up", "reset") or (cmd == "snapshot" and "--print" not in argv) else None
+    if cmd == "up" and "--once-per-session" in argv:
+        marker = runtime_file("opened-" + os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "session"))
+        if os.path.exists(marker) or not cfg["spaces"]:
+            return
+        open(marker, "w").close()
     if cmd == "up":
         if not cfg["spaces"]:
             die("nothing saved yet: arrange your workspaces, then run 'spacekeeper snapshot'")

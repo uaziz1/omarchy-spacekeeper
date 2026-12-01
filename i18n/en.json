@@ -1,0 +1,14 @@
+{
+  "bar.tooltip": "Spacekeeper",
+  "panel.title": "Spaces",
+  "panel.empty": "Nothing saved yet. Arrange your workspaces the way you like them, then press Snapshot all.",
+  "row.goTo": "Go to this space",
+  "row.open": "Open this space",
+  "row.openCount": "%1 open",
+  "row.closed": "closed",
+  "row.reset": "Reset: close its windows and open them again",
+  "row.snapshot": "Snapshot: save what is open on it now",
+  "footer.openAll": "Open all",
+  "footer.snapshotAll": "Snapshot all",
+  "footer.edit": "Edit"
+}
