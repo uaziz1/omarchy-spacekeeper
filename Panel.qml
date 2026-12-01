@@ -93,8 +93,8 @@ Panel {
     return -1
   }
 
-  // How the engine finds a row: a space by name, an unsaved workspace by number.
-  function keyOf(space) { return space.saved ? String(space.name) : String(space.workspace) }
+  // How the engine finds a row: a space by name, an unsaved workspace by its id.
+  function keyOf(space) { return space.saved ? String(space.name) : "#" + Number(space.id) }
   function titleOf(space) {
     return space.saved ? String(space.name) : strings.t("row.workspace", "Workspace %1").arg(space.workspace)
   }
@@ -124,7 +124,12 @@ Panel {
     service(["rename", keyOf(space), clean])
   }
 
-  // Dropping one row on another trades their workspaces; nothing else moves.
+  // Dropping a row on another puts it in that place; the rows in between
+  // shift along one each (a chain of swaps). Shift+drop swaps just the two.
+  function moveSpace(dragged, target) {
+    service(["move", keyOf(dragged), keyOf(target)])
+  }
+
   function swapSpaces(dragged, target) {
     service(["swap", keyOf(dragged), keyOf(target)])
   }
@@ -231,7 +236,7 @@ Panel {
             visible: root.spaces.length > 1
             opacity: 0.5
             font.pixelSize: Style.font.caption
-            text: strings.t("panel.dragHint", "drag ↕ or Ctrl+↑↓ to swap")
+            text: strings.t("panel.dragHint", "drag ↕ to move · Shift+drag to swap")
           }
         }
 
@@ -270,13 +275,16 @@ Panel {
                 keys: ["spacekeeper-space"]
                 onDropped: function(event) {
                   var source = event.source ? event.source.space : null
-                  if (source && source.id !== row.modelData.id) root.swapSpaces(source, row.modelData)
+                  if (!source || source.id === row.modelData.id) return
+                  if (event.source.swapOnly) root.swapSpaces(source, row.modelData)
+                  else root.moveSpace(source, row.modelData)
                 }
               }
 
               Item {
                 id: tile
                 property var space: row.modelData
+                property bool swapOnly: false   // Shift held when dropped
                 width: row.width
                 height: row.height
                 Drag.active: grip.drag.active
@@ -325,7 +333,8 @@ Panel {
                     cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     drag.target: tile
                     drag.axis: Drag.YAxis
-                    onReleased: {
+                    onReleased: function(mouse) {
+                      tile.swapOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0
                       tile.Drag.drop()
                       tile.y = 0
                     }
@@ -333,7 +342,7 @@ Panel {
 
                   PanelToolTip {
                     visible: grip.containsMouse && !grip.drag.active
-                    text: strings.t("row.drag", "Drag onto another space to swap their workspaces (or Ctrl+↑/↓)")
+                    text: strings.t("row.drag", "Drag to move this space there; the ones in between shift along. Hold Shift when dropping to swap just the two. Ctrl+↑/↓ moves by one.")
                   }
                 }
 

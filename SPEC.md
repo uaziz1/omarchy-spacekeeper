@@ -94,6 +94,7 @@ pin = ["slack"]              # window classes (regex) that always open here
   renumbers both workspaces whole (`hl.dsp.workspace.change_id`, parking one
   at 99999), so open windows and their arrangement go along; no other space
   moves. Same monitor only.
+- **move space target**: the space takes the target's place in the list of spaces and occupied workspaces on its monitor; those in between shift one place toward its old number. Done as a chain of neighbour swaps in one locked run with one save. In the panel a plain drop moves, Shift+drop swaps.
 - **Pinning**: the service listens for `openwindow` events; a window whose
   class matches a space's `pin` is moved to that space's workspace (and
   focused there when `follow_pinned`). Nothing is written to the user's

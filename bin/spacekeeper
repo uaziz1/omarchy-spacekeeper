@@ -8,6 +8,8 @@
   spacekeeper rename <space> <name> give a space a new name (a bare workspace
                                     number saves that workspace as a space first)
   spacekeeper swap <space> <space>  trade two workspaces, open windows included
+  spacekeeper move <space> <space>  put the first where the second is; the ones
+                                    in between shift along (a chain of swaps)
   spacekeeper list                  spaces and how many windows they have open
   spacekeeper status --json         state for the bar widget and panel
   spacekeeper pins --json           pin rules and settings for the service
@@ -754,8 +756,63 @@ def swap(cfg, a, b):
     print(f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}")
 
 
+def move(cfg, a, b):
+    """Move a to b's place in the list of spaces and occupied workspaces on
+    its monitor; everything in between shifts one place toward a's old
+    number. Done as a chain of swaps with the neighbour, so each step
+    renumbers whole workspaces and windows keep their arrangement."""
+    (sa, ida), (sb, idb) = a, b
+    if ida == idb:
+        return
+    block = (ida - 1) // 10
+    if (idb - 1) // 10 != block:
+        die("those are on different monitors; move within one monitor")
+    occupied = {w.get("id") for w in json.loads(hypr("workspaces", "-j") or "[]")}
+    # Every place in play: saved spaces and occupied workspaces on this monitor.
+    entries = {}
+    for s in cfg["spaces"]:
+        wid = ws_id(s)
+        if (wid - 1) // 10 == block:
+            entries[wid] = s
+    for wid in occupied:
+        if wid and wid > 0 and (wid - 1) // 10 == block:
+            entries.setdefault(wid, None)
+    entries.setdefault(ida, sa)
+    entries.setdefault(idb, sb)
+    order = sorted(entries)
+    i, j = order.index(ida), order.index(idb)
+    step = 1 if j > i else -1
+    cur = ida
+    for k in range(i + step, j + step, step):
+        nxt = order[k]
+        neighbour = entries[nxt]
+        used = {w.get("id") for w in json.loads(hypr("workspaces", "-j") or "[]")}
+        if cur in used and nxt in used:
+            renumber(nxt, 99999)
+            renumber(cur, nxt)
+            renumber(99999, cur)
+        elif cur in used:
+            renumber(cur, nxt)
+        elif nxt in used:
+            renumber(nxt, cur)
+        if neighbour:
+            neighbour["workspace"] = (cur - 1) % 10 + 1
+        cur = nxt
+    if sa:
+        sa["workspace"] = (cur - 1) % 10 + 1
+    if any(entries[w] for w in order):
+        cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
+        save(cfg)
+    name = sa["name"] if sa else f"workspace {(ida - 1) % 10 + 1}"
+    print(f"Moved {name} to {(cur - 1) % 10 + 1}; {abs(j - i) - 1} in between shifted along")
+
+
 def resolve(cfg, arg):
-    """(space or None, workspace id) for a space name/number or a bare workspace number."""
+    """(space or None, workspace id) for a space name/number, a bare workspace
+    number on the main monitor, or #<id> for an exact Hyprland workspace id."""
+    if arg.startswith("#") and arg[1:].isdigit():
+        wid = int(arg[1:])
+        return next((s for s in cfg["spaces"] if ws_id(s) == wid), None), wid
     m = [s for s in cfg["spaces"] if s["name"].lower() == arg.lower()] or \
         [s for s in cfg["spaces"] if str(s["workspace"]) == arg]
     if m:
@@ -819,7 +876,7 @@ def main():
         print(__doc__.strip())
         return
     cfg = load()
-    held = lock() if cmd in ("up", "reset", "rename", "swap") or (cmd == "snapshot" and "--print" not in argv) else None
+    held = lock() if cmd in ("up", "reset", "rename", "swap", "move") or (cmd == "snapshot" and "--print" not in argv) else None
     if cmd == "up" and "--once-per-session" in argv:
         marker = runtime_file("opened-" + os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "session"))
         if os.path.exists(marker) or not cfg["spaces"]:
@@ -858,6 +915,10 @@ def main():
         if len(rest) != 2:
             die("usage: spacekeeper swap <space> <space>")
         swap(cfg, resolve(cfg, rest[0]), resolve(cfg, rest[1]))
+    elif cmd == "move":
+        if len(rest) != 2:
+            die("usage: spacekeeper move <space> <space or workspace number>")
+        move(cfg, resolve(cfg, rest[0]), resolve(cfg, rest[1]))
     elif cmd == "list":
         for s in status(cfg)["spaces"]:
             if not s["saved"]:

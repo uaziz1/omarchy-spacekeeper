@@ -41,14 +41,16 @@ The bar shows the name of the space you are on. In the panel:
 | | |
 |---|---|
 | Click a space | go to it, and open it if it isn't open |
-| Drag a space by ↕ onto another (or Ctrl+↑/↓) | the two swap workspaces, open windows and all; nothing else moves |
+| Drag a space by ↕ onto another | it moves there and the ones in between shift along one place, open windows and all |
+| Shift + drag | swap just the two; nothing else moves |
+| Ctrl+↑/↓ | move the selected space up or down one place |
 | 󰏫 next to the name (or r) | rename: type, Enter to save, Esc to cancel |
 | *Workspace 8 · not saved* | a workspace with windows that isn't a space yet: 󰄀 saves it, 󰏫 names and saves it |
 | 󰑓 Reset | close that space's windows and open them again, with exactly the saved tabs |
 | 󰄀 Snapshot | save what is open on that space now |
 | Open all / Snapshot all / Edit file | as it says; Edit file opens the config in your editor |
 
-Keyboard: ↑/↓ to select, Enter to open, r to rename, Ctrl+↑/↓ to swap, Esc to close.
+Keyboard: ↑/↓ to select, Enter to open, r to rename, Ctrl+↑/↓ to move, Esc to close.
 
 Right-click the bar icon to snapshot everything.
 
@@ -67,7 +69,8 @@ omarchy-shell spacekeeper reset CC
 omarchy-shell spacekeeper snapshot CC
 omarchy-shell spacekeeper snapshotAll
 omarchy-shell spacekeeper rename CC "Client work"
-omarchy-shell spacekeeper swap CC Personal     # trade workspaces (a bare number works too)
+omarchy-shell spacekeeper move CC 1            # CC to 1, the others shift along
+omarchy-shell spacekeeper swap CC Personal     # trade just the two (a bare number works too)
 omarchy-shell spacekeeper.panel toggle       # the panel, e.g. for a key binding
 ```
 
@@ -154,9 +157,9 @@ week, say). Change those to home pages if you prefer.
 - **Pinning** is done by the plugin's service watching for new windows;
   Spacekeeper does not edit your Hyprland config. A pinned window can show
   for a moment where it was launched before it moves.
-- **Swapping** renumbers the two workspaces in Hyprland
-  (`workspace.change_id`), so their windows and arrangement trade places
-  as a whole, then updates the config.
+- **Moving and swapping** renumber whole workspaces in Hyprland
+  (`workspace.change_id`), so windows and their arrangement go along. A
+  move is a chain of swaps with each neighbour in turn.
 - **Monitors**: workspace numbers follow Omarchy's per-monitor numbering, so
   `workspace = 2` is the second workspace on that space's monitor.
 

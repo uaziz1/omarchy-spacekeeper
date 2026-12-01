@@ -151,6 +151,7 @@ Item {
     function snapshotAll(): string { return root.run(["snapshot"]) }
     function rename(space: string, name: string): string { return root.run(["rename", space, name], false) }
     function swap(first: string, second: string): string { return root.run(["swap", first, second]) }
+    function move(space: string, target: string): string { return root.run(["move", space, target]) }
     function reloadPins(): string { root.loadPins(); return "ok" }
     function lastResult(): string { return root.lastOutput }
     function pinCount(): int { return root.pins.length }
