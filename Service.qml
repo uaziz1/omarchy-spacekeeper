@@ -149,6 +149,8 @@ Item {
     function reset(space: string): string { return root.run(["reset", space]) }
     function snapshot(space: string): string { return root.run(["snapshot", space]) }
     function snapshotAll(): string { return root.run(["snapshot"]) }
+    function rename(space: string, name: string): string { return root.run(["rename", space, name], false) }
+    function swap(first: string, second: string): string { return root.run(["swap", first, second]) }
     function reloadPins(): string { root.loadPins(); return "ok" }
     function lastResult(): string { return root.lastOutput }
     function pinCount(): int { return root.pins.length }

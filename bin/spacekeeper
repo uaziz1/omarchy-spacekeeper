@@ -5,6 +5,8 @@
   spacekeeper reset <space...>      close a space's windows and open it again
   spacekeeper snapshot [space...]   save what is open into the config
   spacekeeper snapshot --print      show what would be saved
+  spacekeeper rename <space> <name> give a space a new name
+  spacekeeper swap <space> <space>  trade two spaces' workspaces, open windows included
   spacekeeper list                  spaces and how many windows they have open
   spacekeeper status --json         state for the bar widget and panel
   spacekeeper pins --json           pin rules and settings for the service
@@ -692,6 +694,52 @@ def snapshot(cfg, spaces, print_only=False):
     print(f"Saved {CONFIG}" + (f" (previous version: {os.path.basename(backup)})" if backup else ""))
 
 
+def rename(cfg, space, new):
+    new = " ".join(str(new).split())
+    if not new:
+        die("the new name is empty")
+    if any(s is not space and s["name"].lower() == new.lower() for s in cfg["spaces"]):
+        die(f"there is already a space called '{new}'")
+    old = space["name"]
+    space["name"] = new
+    for g in space["groups"]:
+        if g["name"] == old:
+            g["name"] = new
+    save(cfg)
+    print(f"Renamed {old} to {new}")
+
+
+def renumber(src, dst):
+    dispatch(f'hl.dsp.workspace.change_id({{ workspace = "{src}", id = {dst} }})')
+    time.sleep(0.15)
+
+
+def swap(cfg, a, b):
+    """Trade two spaces' workspaces. Hyprland renumbers each workspace as a
+    whole, so open windows and their arrangement go with it."""
+    if a is b:
+        return
+    ida, idb = ws_id(a), ws_id(b)
+    if (ida - 1) // 10 != (idb - 1) // 10:
+        die("those spaces are on different monitors; swap spaces on the same monitor")
+    used = {c["workspace"]["id"] for c in clients()} | {
+        w.get("id") for w in json.loads(hypr("workspaces", "-j") or "[]")}
+    if ida in used and idb in used:
+        parking = 99999
+        renumber(idb, parking)
+        renumber(ida, idb)
+        renumber(parking, ida)
+    elif ida in used:
+        renumber(ida, idb)
+    elif idb in used:
+        renumber(idb, ida)
+    a["workspace"], b["workspace"] = b["workspace"], a["workspace"]
+    a["monitor"], b["monitor"] = b["monitor"], a["monitor"]
+    cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
+    save(cfg)
+    print(f"Swapped {a['name']} (now {a['workspace']}) and {b['name']} (now {b['workspace']})")
+
+
 def status(cfg):
     cl = clients()
     out = []
@@ -731,7 +779,7 @@ def main():
         print(__doc__.strip())
         return
     cfg = load()
-    held = lock() if cmd in ("up", "reset") or (cmd == "snapshot" and "--print" not in argv) else None
+    held = lock() if cmd in ("up", "reset", "rename", "swap") or (cmd == "snapshot" and "--print" not in argv) else None
     if cmd == "up" and "--once-per-session" in argv:
         marker = runtime_file("opened-" + os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "session"))
         if os.path.exists(marker) or not cfg["spaces"]:
@@ -749,6 +797,16 @@ def main():
         reset(cfg, find(cfg, rest))
     elif cmd == "snapshot":
         snapshot(cfg, find(cfg, rest), print_only="--print" in argv)
+    elif cmd == "rename":
+        args = [a for a in argv[1:]]
+        if len(args) < 2:
+            die("usage: spacekeeper rename <space> <new name>")
+        rename(cfg, find(cfg, [args[0]])[0], " ".join(args[1:]))
+    elif cmd == "swap":
+        if len(rest) != 2:
+            die("usage: spacekeeper swap <space> <space>")
+        a, b = find(cfg, rest)
+        swap(cfg, a, b)
     elif cmd == "list":
         for s in status(cfg)["spaces"]:
             print(f"{s['workspace']:>2}  {s['name']:<16} {s['open']} of its windows open" + (f"  (pinned: {', '.join(s['pin'])})" if s["pin"] else ""))

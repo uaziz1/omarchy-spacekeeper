@@ -10,5 +10,7 @@
   "row.snapshot": "Snapshot: save what is open on it now",
   "footer.openAll": "Open all",
   "footer.snapshotAll": "Snapshot all",
-  "footer.edit": "Edit"
+  "footer.edit": "Edit",
+  "row.drag": "Drag onto another space to swap their workspaces",
+  "row.rename": "Rename"
 }

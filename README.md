@@ -32,8 +32,8 @@ browser's "close all tabs?" dialog for you.
 1. Arrange your workspaces the way you like them: browser windows with the
    tabs you want, apps, Super+G groups.
 2. Click the Spacekeeper icon on the bar and press **Snapshot all**. Every
-   workspace with windows becomes a space. Rename them in the config
-   (**Edit**); "Workspace 6" becomes "Terminals".
+   workspace with windows becomes a space. Rename them with 󰏫 in the
+   panel; "Workspace 6" becomes "Terminals".
 3. After a reboot, press **Open all** (or turn on `open_at_login`).
 
 The bar shows the name of the space you are on. In the panel:
@@ -41,6 +41,8 @@ The bar shows the name of the space you are on. In the panel:
 | | |
 |---|---|
 | Click a space | go to it, and open it if it isn't open |
+| Drag a space by its number onto another | the two swap workspaces, open windows and all; nothing else moves |
+| 󰏫 Rename | type a new name, Enter to save, Esc to cancel |
 | 󰑓 Reset | close that space's windows and open them again, with exactly the saved tabs |
 | 󰄀 Snapshot | save what is open on that space now |
 | Open all / Snapshot all / Edit | as it says; Edit opens the config in your editor |
@@ -61,6 +63,8 @@ omarchy-shell spacekeeper up CC              # open one space (name or number)
 omarchy-shell spacekeeper reset CC
 omarchy-shell spacekeeper snapshot CC
 omarchy-shell spacekeeper snapshotAll
+omarchy-shell spacekeeper rename CC "Client work"
+omarchy-shell spacekeeper swap CC Personal     # trade workspaces
 omarchy-shell spacekeeper.panel toggle       # the panel, e.g. for a key binding
 ```
 
@@ -147,6 +151,9 @@ week, say). Change those to home pages if you prefer.
 - **Pinning** is done by the plugin's service watching for new windows;
   Spacekeeper does not edit your Hyprland config. A pinned window can show
   for a moment where it was launched before it moves.
+- **Swapping** renumbers the two workspaces in Hyprland
+  (`workspace.change_id`), so their windows and arrangement trade places
+  as a whole, then updates the config.
 - **Monitors**: workspace numbers follow Omarchy's per-monitor numbering, so
   `workspace = 2` is the second workspace on that space's monitor.
 

@@ -24,7 +24,7 @@ Id `io.github.uaziz1.spacekeeper`, MIT, public on the Omarchy plugin marketplace
 | Engine | `bin/spacekeeper` (Python 3, standard library only) | `up`, `reset`, `snapshot`, `list`, `status --json`. Does all window work through `hyprctl`. |
 | Service | `service` (`Service.qml`) | Runs the engine, watches Hyprland for new windows and moves pinned ones, optional open-at-login, IPC target `spacekeeper`. |
 | Bar widget | `bar-widget` (`BarWidget.qml`) | Shows the current workspace's name (or all of them); click opens the panel. Separate from Omarchy's workspaces widget, which stays. |
-| Panel | from the bar widget | List of spaces: open / reset / snapshot each, snapshot all, open all, edit config. |
+| Panel | from the bar widget | List of spaces: open / rename / reset / snapshot each, drag one onto another to swap their workspaces, snapshot all, open all, edit config. |
 | Menu | user extension snippet | Omarchy menu → Spacekeeper entries (README gives the snippet; not written by the plugin). |
 
 Python is always present on Omarchy (uwsm depends on it). No other
@@ -87,6 +87,12 @@ pin = ["slack"]              # window classes (regex) that always open here
   workspace number; occupied workspaces no space covers become new
   `Workspace N` spaces (snapshot-all only). Unknown apps are saved from their
   command line with `new = true`.
+- **rename space name**: names are unique (case-insensitive); the group
+  that carried the old name is renamed with it.
+- **swap space space**: the two spaces trade workspace numbers. Hyprland
+  renumbers both workspaces whole (`hl.dsp.workspace.change_id`, parking one
+  at 99999), so open windows and their arrangement go along; no other space
+  moves. Same monitor only.
 - **Pinning**: the service listens for `openwindow` events; a window whose
   class matches a space's `pin` is moved to that space's workspace (and
   focused there when `follow_pinned`). Nothing is written to the user's
@@ -98,7 +104,7 @@ pin = ["slack"]              # window classes (regex) that always open here
 
 ## IPC and CLI
 
-`omarchy-shell spacekeeper up [name] | reset <name> | snapshot [name] | list | status | panel`
+`omarchy-shell spacekeeper up <name> | upAll | reset <name> | snapshot <name> | snapshotAll | rename <name> <new> | swap <a> <b>`; panel: `omarchy-shell spacekeeper.panel toggle`
 
 The engine also runs directly:
 `~/.config/omarchy/plugins/io.github.uaziz1.spacekeeper/bin/spacekeeper …`;

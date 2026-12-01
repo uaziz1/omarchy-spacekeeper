@@ -20,6 +20,7 @@ Panel {
   property bool configExists: false
   property int cursor: 0
   property bool cursorActive: false
+  property int editing: -1       // row whose name is being edited
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -66,7 +67,10 @@ Panel {
   }
 
   Component.onCompleted: refresh()
-  onOpenedChanged: if (opened) { refresh(); cursorActive = false; cursor = Math.max(0, indexOfActive()) }
+  onOpenedChanged: {
+    editing = -1
+    if (opened) { refresh(); cursorActive = false; cursor = Math.max(0, indexOfActive()) }
+  }
 
   // Window counts only matter while the panel is up.
   Connections {
@@ -98,6 +102,18 @@ Panel {
 
   function resetSpace(space) { root.close(); service(["reset", String(space.name)]) }
   function snapshotSpace(space) { service(["snapshot", String(space.name)]); refreshLater.restart() }
+  function finishRename(space, name) {
+    root.editing = -1
+    var clean = String(name || "").trim()
+    if (clean === "" || clean === String(space.name)) return
+    service(["rename", String(space.name), clean])
+  }
+
+  // Dropping one space on another trades their workspaces; nothing else moves.
+  function swapSpaces(dragged, target) {
+    service(["swap", String(dragged.name), String(target.name)])
+  }
+
   function openAll() { root.close(); service(["upAll"]) }
   function snapshotAll() { service(["snapshotAll"]); refreshLater.restart() }
   function editConfig() { root.close(); Quickshell.execDetached(["omarchy-launch-editor", root.configPath]) }
@@ -145,7 +161,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(380))
+    contentWidth: panel.fittedContentWidth(Style.space(420))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     content: PanelKeyCatcher {
@@ -184,63 +200,157 @@ Panel {
           Repeater {
             model: root.spaces
 
+            // A row is a drop target; its tile can be dragged by the number
+            // onto another row, and the two spaces swap workspaces.
             Item {
               id: row
               required property var modelData
               required property int index
               readonly property bool here: modelData.id === root.activeId
+              readonly property bool editing: root.editing === index
               width: parent.width
               implicitHeight: openButton.implicitHeight
+              z: grip.drag.active ? 10 : 0
 
-              Button {
-                id: openButton
-                anchors.left: parent.left
-                anchors.right: actions.left
-                anchors.rightMargin: Style.space(6)
-                leftAlign: true
-                text: row.modelData.workspace + "   " + row.modelData.name
-                foreground: root.bar.foreground
-                fontFamily: root.bar.fontFamily
-                fontSize: Style.font.bodySmall
-                active: row.here
-                hasCursor: root.cursorActive && root.cursor === row.index
-                tooltipText: row.modelData.open > 0
-                  ? strings.t("row.goTo", "Go to this space")
-                  : strings.t("row.open", "Open this space")
-                onClicked: root.openSpace(row.modelData)
-                onHovered: function(h) { if (h) { root.cursorActive = true; root.cursor = row.index } }
+              DropArea {
+                id: drop
+                anchors.fill: parent
+                keys: ["spacekeeper-space"]
+                onDropped: function(event) {
+                  if (event.source && event.source.space && event.source.space.name !== row.modelData.name)
+                    root.swapSpaces(event.source.space, row.modelData)
+                }
               }
 
-              Row {
-                id: actions
-                anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(4)
+              Rectangle {
+                anchors.fill: parent
+                radius: Style.cornerRadius
+                visible: drop.containsDrag && !grip.drag.active
+                color: "transparent"
+                border.width: Math.max(1, Style.space(2))
+                border.color: Commons.Color.accent
+              }
+
+              Item {
+                id: tile
+                property var space: row.modelData
+                width: row.width
+                height: row.height
+                opacity: grip.drag.active ? 0.85 : 1
+                Drag.active: grip.drag.active
+                Drag.source: tile
+                Drag.keys: ["spacekeeper-space"]
+                Drag.hotSpot.x: width / 2
+                Drag.hotSpot.y: height / 2
 
                 PlainLabel {
+                  id: number
+                  anchors.left: parent.left
                   anchors.verticalCenter: parent.verticalCenter
-                  opacity: row.modelData.open > 0 ? 0.8 : 0.4
-                  font.pixelSize: Style.font.caption
-                  text: row.modelData.open > 0
-                    ? strings.t("row.openCount", "%1 open").arg(Commons.I18n.formatNumber(row.modelData.open))
-                    : strings.t("row.closed", "closed")
-                  rightPadding: Style.space(4)
+                  width: Style.space(34)
+                  horizontalAlignment: Text.AlignHCenter
+                  text: grip.containsMouse || grip.drag.active ? "󰇛" : String(row.modelData.workspace)
+                  opacity: grip.containsMouse || grip.drag.active ? 1 : 0.7
+
+                  MouseArea {
+                    id: grip
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                    drag.target: tile
+                    drag.axis: Drag.YAxis
+                    onReleased: {
+                      tile.Drag.drop()
+                      tile.y = 0
+                    }
+                  }
+
+                  PanelToolTip {
+                    visible: grip.containsMouse && !grip.drag.active
+                    text: strings.t("row.drag", "Drag onto another space to swap their workspaces")
+                  }
                 }
 
                 Button {
-                  iconText: "󰑓"
-                  tooltipText: strings.t("row.reset", "Reset: close its windows and open them again")
+                  id: openButton
+                  visible: !row.editing
+                  anchors.left: number.right
+                  anchors.right: actions.left
+                  anchors.rightMargin: Style.space(6)
+                  leftAlign: true
+                  text: row.modelData.name
                   foreground: root.bar.foreground
                   fontFamily: root.bar.fontFamily
-                  onClicked: root.resetSpace(row.modelData)
+                  fontSize: Style.font.bodySmall
+                  active: row.here
+                  hasCursor: root.cursorActive && root.cursor === row.index
+                  tooltipText: row.modelData.open > 0
+                    ? strings.t("row.goTo", "Go to this space")
+                    : strings.t("row.open", "Open this space")
+                  onClicked: root.openSpace(row.modelData)
+                  onHovered: function(h) { if (h) { root.cursorActive = true; root.cursor = row.index } }
                 }
 
-                Button {
-                  iconText: "󰄀"
-                  tooltipText: strings.t("row.snapshot", "Snapshot: save what is open on it now")
+                TextField {
+                  id: nameField
+                  visible: row.editing
+                  anchors.left: number.right
+                  anchors.right: actions.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
                   foreground: root.bar.foreground
-                  fontFamily: root.bar.fontFamily
-                  onClicked: root.snapshotSpace(row.modelData)
+                  font.pixelSize: Style.font.bodySmall
+                  verticalPadding: Style.space(3)
+                  maximumLength: 40
+                  onVisibleChanged: if (visible) {
+                    text = row.modelData.name
+                    selectAll()
+                    forceActiveFocus()
+                  }
+                  onAccepted: root.finishRename(row.modelData, text)
+                  Keys.onEscapePressed: function(event) { root.editing = -1; event.accepted = true }
+                  onActiveFocusChanged: if (!activeFocus && row.editing) root.editing = -1
+                }
+
+                Row {
+                  id: actions
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
+
+                  PlainLabel {
+                    anchors.verticalCenter: parent.verticalCenter
+                    opacity: row.modelData.open > 0 ? 0.8 : 0.4
+                    font.pixelSize: Style.font.caption
+                    text: row.modelData.open > 0
+                      ? strings.t("row.openCount", "%1 open").arg(Commons.I18n.formatNumber(row.modelData.open))
+                      : strings.t("row.closed", "closed")
+                    rightPadding: Style.space(4)
+                  }
+
+                  Button {
+                    iconText: "󰏫"
+                    tooltipText: strings.t("row.rename", "Rename")
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    onClicked: root.editing = row.editing ? -1 : row.index
+                  }
+
+                  Button {
+                    iconText: "󰑓"
+                    tooltipText: strings.t("row.reset", "Reset: close its windows and open them again")
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    onClicked: root.resetSpace(row.modelData)
+                  }
+
+                  Button {
+                    iconText: "󰄀"
+                    tooltipText: strings.t("row.snapshot", "Snapshot: save what is open on it now")
+                    foreground: root.bar.foreground
+                    fontFamily: root.bar.fontFamily
+                    onClicked: root.snapshotSpace(row.modelData)
+                  }
                 }
               }
             }
