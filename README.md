@@ -49,11 +49,12 @@ The bar shows the name of the space you are on (an hourglass while Spacekeeper i
 | *Workspace 8 · not saved* | a workspace with windows that isn't a space yet: 󰄀 saves it, 󰏫 names and saves it |
 | 󰑓 Reopen fresh (press twice) | close that space's windows and open them again, with exactly the saved tabs |
 | 󰆓 Save | remember what is open on that space now |
+| 󰆴 Delete (press twice) | forget the space; its windows stay open and the workspace shows as not saved. History can bring it back |
 | Open all / Save all / History | as it says; 󰈙 at the right opens the config file in your editor |
 
 ### History
 
-Every snapshot, rename, move, swap and restore saves the previous setup as
+Every snapshot, rename, move, swap, delete and restore saves the previous setup as
 a version (the last 10 are kept). Moves, swaps and renames made within a
 minute of each other count as one version, and a snapshot that changes
 nothing doesn't use one up. **History** in the panel lists the versions
@@ -75,13 +76,13 @@ Keyboard, everywhere in the panel:
 | Key | Spaces view | History view |
 |---|---|---|
 | ↑ / ↓ | move between rows, and down into the buttons at the bottom | move between the option and the versions |
-| ← / → | move between a row's actions (open, rename, reset, save) or the bottom buttons | |
+| ← / → | move between a row's actions (open, rename, reset, save, delete) or the bottom buttons | |
 | Enter / Space | do the selected action | toggle the option, or restore |
-| r / s / x | rename / save / reopen fresh the selected space | |
+| r / s / f / d (or Del) | rename / save / reopen fresh / delete the selected space | |
 | Ctrl+↑ / ↓ | move the selected space up or down one place | |
 | Esc | close | back to Spaces |
 
-Reopen fresh and Restore ask for a second press ("Close & reopen?", "Restore?") before they do anything.
+Reopen fresh, Delete and Restore ask for a second press ("Close & reopen?", "Delete?", "Restore?") before they do anything.
 
 Right-click the bar icon to open the History.
 
@@ -102,6 +103,7 @@ omarchy-shell spacekeeper snapshotAll
 omarchy-shell spacekeeper rename Work "Client work"
 omarchy-shell spacekeeper move Work 1            # Work to 1, the others shift along
 omarchy-shell spacekeeper swap Work Personal     # trade just the two (a bare number works too)
+omarchy-shell spacekeeper remove Notes           # delete a space (its windows stay open)
 omarchy-shell spacekeeper panel              # the panel on the focused monitor, e.g. for a key binding
 ```
 
@@ -133,7 +135,7 @@ Omarchy menu entries, in `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
 
 `~/.config/omarchy/spacekeeper.toml`. Saving writes it (keeping the last
 ten versions as `spacekeeper.toml.bak.<time>`), and it is plain TOML if you
-want to tidy it by hand. Save and the panel's rename, move and swap
+want to tidy it by hand. Save and the panel's rename, move, swap and delete
 rewrite the file: your settings and any extra keys are kept, comments are
 not.
 
@@ -193,6 +195,13 @@ week, say). Change those to home pages if you prefer.
 - **Moving and swapping** renumber whole workspaces in Hyprland
   (`workspace.change_id`), so windows and their arrangement go along. A
   move is a chain of swaps with each neighbour in turn.
+- **Saving after windows moved**: a space follows its windows to another
+  workspace when at least half of the windows that identify it are there:
+  browser windows (same profile, at least half the saved tabs) and apps
+  without `new = true` (such as web apps or single-instance apps in your
+  config). Terminals and other `new = true` apps don't count, so a space
+  that holds only a terminal stays put, and a terminal on another workspace
+  is saved as its own space.
 - **Monitors**: workspace numbers follow Omarchy's per-monitor numbering, so
   `workspace = 2` is the second workspace on that space's monitor.
 

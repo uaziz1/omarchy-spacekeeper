@@ -31,7 +31,7 @@ Panel {
   // the versions. A destructive action waits for a second press (confirmKey).
   property int cursor: 0
   property bool cursorActive: false
-  property int part: 0           // 0 open, 1 rename, 2 reset, 3 snapshot
+  property int part: 0           // 0 open, 1 rename, 2 reset, 3 snapshot, 4 delete
   property bool cursorPlaced: false  // moved by the user since the panel opened
   property int hCursor: -1
   property string confirmKey: ""
@@ -77,6 +77,10 @@ Panel {
     for (var i = 1; i < spaces.length; i++) if (spaces[i].block !== spaces[0].block) return true
     return false
   }
+  readonly property bool hasSavedSpaces: {
+    for (var i = 0; i < spaces.length; i++) if (spaces[i].saved) return true
+    return false
+  }
   // On the bar a long name is shortened; the tooltip has it in full.
   readonly property string barName: currentName.length > 18 ? currentName.slice(0, 17) + "…" : currentName
 
@@ -119,11 +123,26 @@ Panel {
       onStreamFinished: {
         try {
           var data = JSON.parse(text)
+          var wasInFooter = root.inFooter
+          var oldFooterIndex = root.footerIndex
           root.spaces = data.spaces instanceof Array ? data.spaces : []
           root.configExists = data.exists === true
           // The list can arrive just after the panel opens: start the cursor
           // on the current space unless the user has already moved it.
-          if (root.opened && !root.cursorPlaced) root.cursor = Math.max(0, root.indexOfActive())
+          if (root.opened && !root.cursorPlaced) {
+            var active = root.indexOfActive()
+            root.cursor = active >= 0 ? active : (root.spaces.length > 0 ? 0 : 1)
+            root.part = 0
+          } else if (wasInFooter) {
+            root.cursor = root.spaces.length + Math.max(0, Math.min(root.footerCount - 1, oldFooterIndex))
+          } else if (root.spaces.length === 0) {
+            root.cursor = 1  // Save all (Open all is disabled when nothing is saved)
+            root.part = 0
+          } else {
+            if (root.cursor >= root.spaces.length) root.cursor = root.spaces.length - 1
+            var parts = root.rowParts(root.spaces[root.cursor])
+            if (parts.indexOf(root.part) < 0) root.part = 0
+          }
         } catch (e) {}
       }
     }
@@ -152,6 +171,7 @@ Panel {
       up: strings.t("busy.up", "Opening %1"), reset: strings.t("busy.reset", "Reopening %1"),
       snapshot: strings.t("busy.save", "Saving %1"), rename: strings.t("busy.rename", "Renaming %1"),
       swap: strings.t("busy.swap", "Swapping %1"), move: strings.t("busy.move", "Moving %1"),
+      "delete": strings.t("busy.delete", "Deleting %1"), remove: strings.t("busy.delete", "Deleting %1"),
       restore: strings.t("busy.restore", "Restoring a version")
     }
     var label = labels[busy.cmd] || strings.t("busy.working", "Working %1")
@@ -193,7 +213,9 @@ Panel {
     view = "spaces"
     confirmKey = ""
     if (opened) {
-      refresh(); cursorActive = true; cursorPlaced = false; part = 0; cursor = Math.max(0, indexOfActive())
+      refresh(); cursorActive = true; cursorPlaced = false; part = 0
+      var active = indexOfActive()
+      cursor = active >= 0 ? active : (spaces.length > 0 ? 0 : 1)
       takeViewRequest()
     }
   }
@@ -257,6 +279,14 @@ Panel {
     service(["reset", keyOf(space)])
   }
   function snapshotSpace(space) { service(["snapshot", keyOf(space)]); refreshLater.restart() }
+
+  // Forgets the space; its windows stay open and its row turns into a "not
+  // saved" workspace. History keeps the version before, so it can come back.
+  function deleteSpace(space) {
+    if (!space.saved || !confirmed("delete:" + keyOf(space))) return
+    root.part = 0
+    service(["remove", keyOf(space)])
+  }
 
   function startRename(index) { root.editing = root.editing === index ? -1 : index }
   function finishRename(space, name) {
@@ -325,6 +355,7 @@ Panel {
     case "rename": return strings.t("event.rename", "Renamed %1 → %2").arg(ev.from).arg(ev.to)
     case "swap": return strings.t("event.swap", "Swapped %1 and %2").arg(ev.a).arg(ev.b)
     case "move": return strings.t("event.move", "Moved %1 to %2").arg(ev.name).arg(ev.to)
+    case "delete": return strings.t("event.delete", "Deleted %1").arg(ev.name)
     case "restore": return strings.t("event.restore", "Restored: %1").arg(eventText(ev.of, ev.action))
     case "merged": return strings.tn("event.merged", ev.count).arg(Commons.I18n.formatNumber(ev.count))
       .arg(eventText(ev.first, "")).arg(eventText(ev.last, ""))
@@ -401,7 +432,7 @@ Panel {
     }
   }
 
-  function rowParts(space) { return space && space.saved ? [0, 1, 2, 3] : [0, 1, 3] }
+  function rowParts(space) { return space && space.saved ? [0, 1, 2, 3, 4] : [0, 1, 3] }
 
   function activateCursor() {
     if (root.editing >= 0 || Date.now() - root.renamedAt < 500) return
@@ -412,7 +443,7 @@ Panel {
     }
     if (root.inFooter) {
       var i = root.footerIndex
-      if (i === 0 && root.configExists) root.openAll()
+      if (i === 0 && root.hasSavedSpaces) root.openAll()
       else if (i === 1) root.snapshotAll()
       else if (i === 2 && root.configExists) root.showHistory()
       else if (i === 3 && root.configExists) root.editConfig()
@@ -423,21 +454,32 @@ Panel {
     if (root.part === 1) root.startRename(root.cursor)
     else if (root.part === 2) root.resetSpace(space)
     else if (root.part === 3) root.snapshotSpace(space)
+    else if (root.part === 4) root.deleteSpace(space)
     else root.openSpace(space)
   }
 
-  function rowKey(text) {
+  function rowKey(text, modifiers) {
     if (root.view !== "spaces" || root.inFooter) return
+    if (modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
     var space = root.spaces[root.cursor]
     if (!space) return
-    if (text === "r") root.startRename(root.cursor)
-    else if (text === "s") root.snapshotSpace(space)
+    var k = String(text || "").toLowerCase()
+    if (k === "r") { root.confirmKey = ""; root.startRename(root.cursor) }
+    else if (k === "s") { root.confirmKey = ""; root.snapshotSpace(space) }
+    else if (k === "f") root.resetKey()
+    else if (k === "d") root.deleteKey()
   }
 
   function resetKey() {
     if (root.view !== "spaces" || root.inFooter) return
     var space = root.spaces[root.cursor]
-    if (space && space.saved) { root.part = 2; root.resetSpace(space) }
+    if (space && space.saved) { root.cursorActive = true; root.cursorPlaced = true; root.part = 2; root.resetSpace(space) }
+  }
+
+  function deleteKey() {
+    if (root.view !== "spaces" || root.inFooter) return
+    var space = root.spaces[root.cursor]
+    if (space && space.saved) { root.cursorActive = true; root.cursorPlaced = true; root.part = 4; root.deleteSpace(space) }
   }
 
   function hasRowCursor(index, part) {
@@ -502,8 +544,8 @@ Panel {
       reorderable: true
       onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
       onReorderRequested: function(dy) { if (root.view === "spaces" && !root.inFooter) root.swapWithNeighbour(dy) }
-      onTextKey: function(text, modifiers) { root.rowKey(text) }
-      onDeleteRequested: root.resetKey()
+      onTextKey: function(text, modifiers) { root.rowKey(text, modifiers) }
+      onDeleteRequested: root.deleteKey()
       onActivateRequested: root.activateCursor()
       onCloseRequested: {
         if (root.editing >= 0) root.editing = -1
@@ -727,7 +769,7 @@ Panel {
                   anchors.left: number.right
                   anchors.leftMargin: Style.space(8)
                   anchors.verticalCenter: parent.verticalCenter
-                  width: Math.min(implicitWidth, actions.x - x - pencil.width - Style.space(12))
+                  width: Math.max(0, Math.min(implicitWidth, actions.x - x - pencil.width - Style.space(12)))
                   elide: Text.ElideRight
                   font.pixelSize: Style.font.body
                   font.italic: !row.saved
@@ -813,7 +855,7 @@ Panel {
                     bordered: arming
                     accent: arming ? Commons.Color.urgent : Commons.Color.accent
                     hasCursor: root.hasRowCursor(row.index, 2)
-                    tooltipText: arming ? "" : strings.t("row.reset", "Reopen fresh (x): close its windows and open them again as saved")
+                    tooltipText: arming ? "" : strings.t("row.reset", "Reopen fresh (f): close its windows and open them again as saved")
                     foreground: root.fg
                     fontFamily: root.fontFamily
                     fontSize: Style.font.caption
@@ -829,6 +871,21 @@ Panel {
                     foreground: root.fg
                     fontFamily: root.fontFamily
                     onClicked: root.snapshotSpace(row.modelData)
+                  }
+
+                  Button {
+                    readonly property bool arming: root.confirmKey === "delete:" + root.keyOf(row.modelData)
+                    visible: row.saved
+                    iconText: "󰆴"
+                    text: arming ? strings.t("row.deleteConfirm", "Delete?") : ""
+                    bordered: arming
+                    accent: arming ? Commons.Color.urgent : Commons.Color.accent
+                    hasCursor: root.hasRowCursor(row.index, 4)
+                    tooltipText: arming ? "" : strings.t("row.delete", "Delete (d): forget this space. Its windows stay open, and History can bring it back")
+                    foreground: root.fg
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.caption
+                    onClicked: root.deleteSpace(row.modelData)
                   }
                 }
               }
@@ -906,7 +963,7 @@ Panel {
             width: parent.width
             wrapMode: Text.Wrap
             opacity: 0.7
-            text: strings.t("history.empty", "No earlier versions yet. Every snapshot, rename, move and swap saves one (the last 10 are kept).")
+            text: strings.t("history.empty", "No earlier versions yet. Every save, rename, move, swap and delete keeps one (the last 10 are kept).")
           }
 
           Repeater {
@@ -1025,7 +1082,7 @@ Panel {
             spacing: Style.space(6)
 
             Button {
-              enabled: root.configExists
+              enabled: root.hasSavedSpaces
               hasCursor: root.cursorActive && root.view === "spaces" && root.cursor === root.spaces.length
               CursorRing { shown: parent.hasCursor }
               iconText: "󰐊"

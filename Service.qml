@@ -190,6 +190,7 @@ Item {
     root.lastOutput = (out + (err ? "\n" + err : "")).trim()
     // Failures are always reported; quiet runs (rename) only stay quiet on success.
     var failed = runProc.exitCode !== 0
+    if (!failed) root.loadPins()
     if ((runProc.notify || failed) && root.lastOutput !== "") {
       var lines = root.lastOutput.split("\n")
       var summary = failed
@@ -214,6 +215,8 @@ Item {
     function rename(space: string, name: string): string { return root.run(["rename", space, name], false) }
     function swap(first: string, second: string): string { return root.run(["swap", first, second]) }
     function move(space: string, target: string): string { return root.run(["move", space, target]) }
+    // Forget a space (its windows stay open). `delete` is a reserved word in QML/JS.
+    function remove(space: string): string { return root.run(["delete", space]) }
     // Restore a saved version (id from `spacekeeper history`); the current one is saved first.
     function restore(version: string): string { return root.run(["restore", version]) }
     function restoreKeepWindows(version: string): string { return root.run(["restore", version, "--keep-windows"]) }

@@ -7,6 +7,7 @@
   spacekeeper snapshot --print      show what would be saved
   spacekeeper rename <space> <name> give a space a new name (a bare workspace
                                     number saves that workspace as a space first)
+  spacekeeper delete <space>        forget a space (its windows stay open)
   spacekeeper swap <space> <space>  trade two workspaces, open windows included
   spacekeeper move <space> <space>  put the first where the second is; the ones
                                     in between shift along (a chain of swaps)
@@ -105,7 +106,7 @@ def tv(v):
 
 
 def dump(cfg):
-    out = ["# Spacekeeper. Snapshot and the panel (rename, move, swap) rewrite this",
+    out = ["# Spacekeeper. Snapshot and the panel (rename, move, swap, delete) rewrite this",
            "# file: settings and keys are kept, but comments you add here are not.",
            "# Each [[space]] is a workspace; each [[space.group]] is one Super+G group,",
            "# and its windows become the group's tabs, in order.",
@@ -780,10 +781,12 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
     dblock = default_block(rows)
 
     candidates = []
+    bprofiles = {}
     for bname in BROWSERS:
         b = browser(bname)
         if not os.path.isdir(b["dir"]):
             continue
+        bprofiles[bname] = profiles(b)
         for d, n in profile_names(b).items():
             candidates += [(bname, n, sw) for sw in session_windows(b, d)]
     bmatch = match_browser_windows([c for c in cl if any(c["class"] == b["class"] for b in BROWSERS.values())], candidates)
@@ -855,21 +858,92 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
         row = next((r for r in rows if r[0] == b), None)
         return slot, (row[2] or row[1]) if row else ""
 
+    def canonical_profile(bname, prof):
+        key = str(prof or "Default").lower()
+        return bprofiles.get(bname, {}).get(key, key).lower()
+
+    def identifying(s):
+        """The space's windows that tell it apart: browser windows (profile and
+        tabs) and apps that run once. Terminals and other `new = true` apps don't
+        count, since one terminal looks like any other."""
+        return [w for w in windows_of(s)
+                if ("browser" in w and w.get("tabs")) or ("app" in w and w.get("class") and not w.get("new"))]
+
+    def recognised(w, c):
+        if "browser" in w:
+            m = bmatch.get(c["address"])
+            bname = str(w["browser"]).lower()
+            if not m or m[0] != bname or canonical_profile(bname, m[1]) != canonical_profile(bname, w.get("profile")):
+                return False
+            saved = {str(t) for t in w["tabs"]}
+            return 2 * len(saved & set(m[2]["tabs"])) >= len(saved)  # at least half its tabs
+        return bool(re.search(w["class"], c["class"]))
+
+    def match_count(ids, wins):
+        """Maximum 1-to-1 matches between identifying saved entries and open
+        windows, so one open window cannot satisfy two saved entries."""
+        matched = {}
+        def assign(i, seen):
+            for c in wins:
+                addr = c["address"]
+                if addr in seen or not recognised(ids[i], c):
+                    continue
+                seen.add(addr)
+                if addr not in matched or assign(matched[addr], seen):
+                    matched[addr] = i
+                    return True
+            return False
+        return sum(assign(i, set()) for i in range(len(ids)))
+
+    # A space follows its windows to another workspace only when that workspace
+    # has at least half of the windows that identify it. A space of terminals
+    # never follows: any terminal opened elsewhere would drag it along. Spaces
+    # that stay put keep their workspace reserved so a moving space never
+    # collides onto a closed space's number (a manual swap of two open spaces
+    # still works because both move).
     claimed = {}
+    staying = set()
+    displaced = []
     for s in cfg["spaces"]:
         wid = ws_id(s)
-        if s in spaces and not owns(s, occupied.get(wid, [])):
-            for other, wins in sorted(occupied.items()):
-                if other in claimed.values() or any(ws_id(t) == other and owns(t, wins) for t in cfg["spaces"]):
-                    continue
-                if owns(s, wins):
-                    slot, mon = slot_and_monitor(other)
-                    print(f"{s['name']}: its windows are on workspace {slot} now, moving it there")
-                    s["workspace"], s["monitor"] = slot, mon
-                    wid = other
-                    break
         if owns(s, occupied.get(wid, [])):
             claimed[s["name"]] = wid
+            staying.add(wid)
+        elif s not in spaces:
+            staying.add(wid)
+        else:
+            displaced.append(s)
+
+    ordered = sorted(displaced, key=lambda s: len(identifying(s)), reverse=True)
+    while True:
+        moves = {}
+        taken = set(claimed.values()) | staying
+        for s in ordered:
+            ids = identifying(s)
+            best, best_n = None, 0
+            for other, wins in sorted(occupied.items()):
+                if other in taken:
+                    continue
+                n = match_count(ids, wins)
+                if n > best_n and 2 * n >= len(ids):
+                    best, best_n = other, n
+            if best is not None:
+                moves[s["name"]] = best
+                taken.add(best)
+        stuck = [ws_id(s) for s in displaced if s["name"] not in moves and ws_id(s) not in staying]
+        if not stuck:
+            break
+        staying.update(stuck)
+        if not any(dst in staying for dst in moves.values()):
+            break
+
+    for s in displaced:
+        best = moves.get(s["name"])
+        if best is not None:
+            slot, mon = slot_and_monitor(best)
+            print(f"{s['name']}: its windows are on workspace {slot} now, moving it there")
+            s["workspace"], s["monitor"] = slot, mon
+            claimed[s["name"]] = best
 
     for s in spaces:
         wid = claimed.get(s["name"])
@@ -890,8 +964,9 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
             print(f"  - left out: {x}")
 
     if every or extra_ids:
+        covered = {ws_id(s) for s in cfg["spaces"]}
         for wid, wins in sorted(occupied.items()):
-            if wid in claimed.values() or (extra_ids and wid not in extra_ids):
+            if wid in claimed.values() or (every and not extra_ids and wid in covered) or (extra_ids and wid not in extra_ids):
                 continue
             slot, mon = slot_and_monitor(wid)
             name = f"Workspace {slot}" + (f" ({mon})" if mon else "")
@@ -921,6 +996,14 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
     result = save(cfg, action, "snapshot", event)
     print("Nothing changed since the last save; no new version." if result == "unchanged" else f"Saved {CONFIG}")
     return created
+
+
+def delete(cfg, space):
+    """Forget a space. Its windows stay open (the workspace shows as not saved),
+    and the version before is kept, so History can bring it back."""
+    cfg["spaces"] = [s for s in cfg["spaces"] if s is not space]
+    save(cfg, f"Deleted {space['name']}", "delete", {"kind": "delete", "name": space["name"]})
+    print(f"Deleted {space['name']}; its windows stay open (History can bring it back)")
 
 
 def check_name(cfg, new, space=None):
@@ -1247,8 +1330,8 @@ def main():
     if cmd in ("help", "-h", "--help"):
         print(__doc__.strip())
         return
+    held = lock() if cmd in ("up", "reset", "rename", "delete", "remove", "swap", "move", "restore") or (cmd == "snapshot" and "--print" not in argv) else None
     cfg = load()
-    held = lock() if cmd in ("up", "reset", "rename", "swap", "move", "restore") or (cmd == "snapshot" and "--print" not in argv) else None
     if cmd == "up" and "--once-per-session" in argv:
         marker = runtime_file("opened-" + os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "session"))
         if os.path.exists(marker) or not cfg["spaces"]:
@@ -1284,6 +1367,14 @@ def main():
                 die(f"nothing on workspace {args[0]} to save")
             sp = created[0]
         rename(cfg, sp, " ".join(args[1:]))
+    elif cmd in ("delete", "remove"):
+        args = argv[1:]
+        if len(args) != 1:
+            die("usage: spacekeeper delete <space>")
+        sp, _ = resolve(cfg, args[0])
+        if sp is None:
+            die(f"no space '{args[0]}'")
+        delete(cfg, sp)
     elif cmd == "swap":
         if len(rest) != 2:
             die("usage: spacekeeper swap <space> <space>")
@@ -1326,8 +1417,10 @@ def main():
 
 
 if __name__ == "__main__":
-    mutating = len(sys.argv) > 1 and sys.argv[1] in ("up", "reset", "snapshot", "rename", "swap", "move", "restore") \
-        and "--print" not in sys.argv
+    mutating = len(sys.argv) > 1 and (
+        sys.argv[1] in ("up", "reset", "rename", "delete", "remove", "swap", "move", "restore")
+        or (sys.argv[1] == "snapshot" and "--print" not in sys.argv)
+    )
     if mutating:
         set_busy(sys.argv[1], [a for a in sys.argv[2:] if not a.startswith("--")])
     try:

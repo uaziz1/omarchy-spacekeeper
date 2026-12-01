@@ -24,7 +24,7 @@ Id `io.github.uaziz1.spacekeeper`, MIT, public on the Omarchy plugin marketplace
 | Engine | `bin/spacekeeper` (Python 3, standard library only) | `up`, `reset`, `snapshot`, `list`, `status --json`. Does all window work through `hyprctl`. |
 | Service | `service` (`Service.qml`) | Runs the engine, watches Hyprland for new windows and moves pinned ones, optional open-at-login, IPC target `spacekeeper`. |
 | Bar widget | `bar-widget` (`BarWidget.qml`) | Shows the current workspace's name (or all of them); click opens the panel. Separate from Omarchy's workspaces widget, which stays. |
-| Panel | from the bar widget | List of spaces plus unsaved workspaces that have windows; open / rename / reset / snapshot each; drag 󰆾 onto another row to move a space there (the rows in between shift along), Shift+drag to swap just the two, Ctrl+↑/↓ to move by one; snapshot all, open all, edit config. |
+| Panel | from the bar widget | List of spaces plus unsaved workspaces that have windows; open / rename / reset / snapshot / delete each; drag 󰆾 onto another row to move a space there (the rows in between shift along), Shift+drag to swap just the two, Ctrl+↑/↓ to move by one; snapshot all, open all, edit config. |
 | Menu | user extension snippet | Omarchy menu → Spacekeeper entries (README gives the snippet; not written by the plugin). |
 
 Python is always present on Omarchy (uwsm depends on it). No other
@@ -83,13 +83,24 @@ pin = ["slack"]              # window classes (regex) that always open here
   will not close, wait up to 90 s for the user, then skip.
 - **snapshot [space…]**: write what is open back into the config. Groups
   from Hyprland, browser profile + tabs from the browser's own session file,
-  matched to windows by active tab title. Spaces follow their windows to a new
-  workspace number; occupied workspaces no space covers become new
-  `Workspace N` spaces (snapshot-all only). Unknown apps are saved from their
+  matched to windows by active tab title. A space whose workspace has none
+  of its windows follows them to another workspace only when that workspace
+  holds at least half of the windows that identify the space: browser
+  windows of the same browser and profile with at least half the saved tabs,
+  and apps without `new = true`. Terminals and other `new = true` apps never
+  count (one terminal looks like any other), so a terminal-only space never
+  follows; it is kept as it was. Occupied workspaces no space covers become
+  new `Workspace N` spaces (snapshot-all only). Unknown apps are saved from their
   command line with `new = true`.
 - **Unsaved workspaces**: `status` also lists occupied workspaces no space covers; `snapshot N` and `rename N name` save such a workspace as a new space, and `swap` accepts a bare workspace number.
 - **rename space name**: names are unique (case-insensitive); the group
   that carried the old name is renamed with it.
+- **delete space**: removes the space from the config; its windows stay
+  open (its workspace then lists as not saved) and its pins go with it.
+  Saved as its own version (`event` kind `delete`), never merged, so History
+  can restore it. The panel's 󰆴 (or `d` / `Del`) takes a second press ("Delete?").
+  IPC name `remove`, since `delete` is reserved in QML/JS; the engine accepts
+  both.
 - **swap space space**: the two spaces trade workspace numbers. Hyprland
   renumbers both workspaces whole (`hl.dsp.workspace.change_id`, parking one
   at 99999), so open windows and their arrangement go along; no other space
@@ -106,7 +117,7 @@ pin = ["slack"]              # window classes (regex) that always open here
 
 ## IPC and CLI
 
-`omarchy-shell spacekeeper up <name> | upAll | reset <name> | snapshot <name> | snapshotAll | rename <name> <new> | swap <a> <b> | move <a> <b>`; panel: `omarchy-shell spacekeeper panel | history` (the service has the shell's router open the copy on the focused monitor; the widget registers no IPC of its own because there is one copy per bar)
+`omarchy-shell spacekeeper up <name> | upAll | reset <name> | snapshot <name> | snapshotAll | rename <name> <new> | remove <name> | swap <a> <b> | move <a> <b>`; panel: `omarchy-shell spacekeeper panel | history` (the service has the shell's router open the copy on the focused monitor; the widget registers no IPC of its own because there is one copy per bar)
 
 The engine also runs directly:
 `~/.config/omarchy/plugins/io.github.uaziz1.spacekeeper/bin/spacekeeper …`;
@@ -138,7 +149,7 @@ Brave, Chromium, Google Chrome, Microsoft Edge, Vivaldi. Firefox later.
 ## Panel wording and feedback (round 2 of the UI review)
 
 - User-facing words: Save / Save all (engine command stays `snapshot`), Reopen fresh (engine `reset`), "N windows" (plural), "not open", "now" for the current version.
-- History entries carry a structured `event` ({kind: saveAll|save|saveNew|rename|swap|move|restore|merged, …}) worded by the panel from i18n; `action` stays as English fallback for older entries and the terminal.
+- History entries carry a structured `event` ({kind: saveAll|save|saveNew|rename|delete|swap|move|restore|merged, …}) worded by the panel from i18n; `action` stays as English fallback for older entries and the terminal.
 - Busy: the engine writes `$XDG_RUNTIME_DIR/spacekeeper-busy` ({cmd, args} while working, {} when idle); the bar shows an hourglass and the panel header says what is running. The service drops a job identical to one queued or running.
 - Monitors: `status` rows carry `block` and `monitorLabel` ("Built-in display" or the monitor description); with more than one monitor the panel shows a heading per monitor and refuses drops across monitors.
 - Rename: checked as you type (empty / number-like / taken), Enter only saves a valid name, clicking away saves a valid name.

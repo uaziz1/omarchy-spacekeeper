@@ -101,9 +101,10 @@ class EngineTest(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     @staticmethod
-    def space(name, ws, cls):
+    def space(name, ws, cls, new=False):
         return (f"[[space]]\nname = '{name}'\nworkspace = {ws}\n\n  [[space.group]]\n  name = '{name}'\n\n"
-                f"    [[space.group.window]]\n    app = '{cls}'\n    class = '^{cls}$'\n\n")
+                f"    [[space.group.window]]\n    app = '{cls}'\n    class = '^{cls}$'\n"
+                + ("    new = true\n" if new else "") + "\n")
 
     # ------------------------------------------------------------- config
 
@@ -164,6 +165,149 @@ class EngineTest(unittest.TestCase):
         self.assertEqual([s["name"] for s in self.config()["space"]], ["Only"])
         code, _, _ = self.run_cli("snapshot")
         self.assertEqual(sorted(s["name"] for s in self.config()["space"]), ["Only", "Workspace 2", "Workspace 5"])
+
+    def test_space_follows_an_app_that_runs_once(self):
+        self.write(self.space("Chat", 2, "slack"))
+        self.use(FakeHyprland({6: ["slack"]}))
+        code, out, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertIn("moving it there", out)
+        self.assertEqual({s["name"]: s["workspace"] for s in self.config()["space"]}, {"Chat": 6})
+
+    def test_terminal_space_does_not_follow_another_terminal(self):
+        # Workspace 5 held only a terminal; a different terminal is open on 10.
+        self.write(self.space("Workspace 5", 5, "foot", new=True) + self.space("Chat", 2, "slack"))
+        self.use(FakeHyprland({2: ["slack"], 10: ["foot"]}))
+        code, out, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertNotIn("moving it there", out)
+        spaces = {s["name"]: s["workspace"] for s in self.config()["space"]}
+        self.assertEqual(spaces, {"Chat": 2, "Workspace 5": 5, "Workspace 10": 10})
+
+    def test_space_follows_its_browser_window_only_with_its_tabs(self):
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": os.path.join(self.tmp.name, "none"),
+                                      "class": "brave-browser", "webapp": "brave"}}
+        tabs = {"brave-browser": ["https://mail.example/", "https://cal.example/"]}
+        self.sk.match_browser_windows = lambda wins, cands: {
+            c["address"]: ("brave", "Work", {"tabs": tabs[c["class"]], "active": c["title"]}) for c in wins}
+        self.write("[[space]]\nname = 'Work'\nworkspace = 3\n\n  [[space.group]]\n  name = 'Work'\n\n"
+                   "    [[space.group.window]]\n    browser = 'brave'\n    profile = 'Work'\n"
+                   "    tabs = ['https://mail.example/', 'https://cal.example/']\n\n")
+        self.use(FakeHyprland({7: ["brave-browser"]}))
+        tabs["brave-browser"] = ["https://news.example/"]  # another window of the same profile
+        code, out, _ = self.run_cli("snapshot", "Work")
+        self.assertNotIn("moving it there", out)
+        self.assertEqual(self.config()["space"][0]["workspace"], 3)
+        tabs["brave-browser"] = ["https://mail.example/", "https://cal.example/", "https://docs.example/"]
+        code, out, _ = self.run_cli("snapshot", "Work")
+        self.assertIn("moving it there", out)
+        self.assertEqual(self.config()["space"][0]["workspace"], 7)
+
+    def test_space_follows_browser_with_profile_dir_or_omitted_profile(self):
+        bdir = os.path.join(self.tmp.name, "brave")
+        os.makedirs(bdir)
+        with open(os.path.join(bdir, "Local State"), "w") as f:
+            json.dump({"profile": {"info_cache": {
+                "Default": {"name": "Person 1"},
+                "Profile 1": {"name": "Work"},
+            }}}, f)
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": bdir, "class": "brave-browser", "webapp": "brave"}}
+        by_ws = {
+            6: ("brave", "Person 1", {"tabs": ["https://a.example/"], "active": "A"}),
+            7: ("brave", "Work", {"tabs": ["https://b.example/"], "active": "B"}),
+        }
+        self.sk.match_browser_windows = lambda wins, cands: {c["address"]: by_ws[c["workspace"]["id"]] for c in wins}
+        self.write(
+            "[[space]]\nname = 'Home'\nworkspace = 1\n\n  [[space.group]]\n  name = 'Home'\n\n"
+            "    [[space.group.window]]\n    browser = 'brave'\n"
+            "    tabs = ['https://a.example/']\n\n"
+            "[[space]]\nname = 'Work'\nworkspace = 2\n\n  [[space.group]]\n  name = 'Work'\n\n"
+            "    [[space.group.window]]\n    browser = 'brave'\n    profile = 'Profile 1'\n"
+            "    tabs = ['https://b.example/']\n\n")
+        self.use(FakeHyprland({6: ["brave-browser"], 7: ["brave-browser"]}))
+        code, _, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertEqual({s["name"]: s["workspace"] for s in self.config()["space"]}, {"Home": 6, "Work": 7})
+
+    def test_one_open_window_does_not_count_twice_when_following(self):
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": os.path.join(self.tmp.name, "none"),
+                                      "class": "brave-browser", "webapp": "brave"}}
+        self.sk.match_browser_windows = lambda wins, cands: {
+            c["address"]: ("brave", "Work", {"tabs": ["https://a.example/", "https://b.example/", "https://c.example/"],
+                                             "active": c["title"]}) for c in wins}
+        self.write(
+            "[[space]]\nname = 'Work'\nworkspace = 3\n\n  [[space.group]]\n  name = 'Work'\n\n"
+            "    [[space.group.window]]\n    browser = 'brave'\n    profile = 'Work'\n"
+            "    tabs = ['https://a.example/', 'https://b.example/']\n\n"
+            "    [[space.group.window]]\n    browser = 'brave'\n    profile = 'Work'\n"
+            "    tabs = ['https://b.example/', 'https://c.example/']\n\n"
+            "    [[space.group.window]]\n    app = 'slack'\n    class = '^slack$'\n\n")
+        self.use(FakeHyprland({7: ["brave-browser"]}))
+        code, out, _ = self.run_cli("snapshot", "Work")
+        self.assertEqual(code, 0)
+        self.assertNotIn("moving it there", out)
+        self.assertEqual(self.config()["space"][0]["workspace"], 3)
+
+    def test_following_space_does_not_collide_with_closed_space(self):
+        self.write(self.space("A", 1, "slack") + self.space("B", 2, "discord"))
+        # B is closed; A's window moved onto B's workspace 2.
+        self.use(FakeHyprland({2: ["slack"]}))
+        code, out, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertNotIn("moving it there", out)
+        self.assertEqual({s["name"]: s["workspace"] for s in self.config()["space"]}, {"A": 1, "B": 2})
+        # When both spaces moved and swapped workspaces, both follow cleanly.
+        self.use(FakeHyprland({1: ["discord"], 2: ["slack"]}))
+        code, _, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertEqual({s["name"]: s["workspace"] for s in self.config()["space"]}, {"A": 2, "B": 1})
+
+    # ------------------------------------------------------------- delete
+
+    def test_delete_forgets_a_space_and_history_brings_it_back(self):
+        self.write(self.space("A", 1, "foot")
+                   + "[[space]]\nname = 'B'\nworkspace = 2\npin = ['^kitty$']\n\n"
+                   + "  [[space.group]]\n  name = 'B'\n\n"
+                   + "    [[space.group.window]]\n    app = 'kitty'\n    class = '^kitty$'\n\n")
+        fake = self.use(FakeHyprland({1: ["foot"], 2: ["kitty"]}))
+        # Adjacent mergeable edits before and after delete must not merge with it.
+        self.run_cli("rename", "A", "Alpha")
+        code, out, _ = self.run_cli("delete", "b")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([s["name"] for s in self.config()["space"]], ["Alpha"])
+        self.assertEqual(fake.where("kitty"), [2], "its windows stay open")
+        code, pins_out, _ = self.run_cli("pins")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(pins_out)["pins"], [], "deleted space's pins must be gone")
+        code, out, _ = self.run_cli("status")
+        self.assertIn({"saved": False, "id": 2}, [{"saved": r["saved"], "id": r["id"]} for r in json.loads(out)["spaces"]])
+        h = self.history()
+        self.assertEqual(h[0]["event"], {"kind": "delete", "name": "B"})
+        self.assertEqual(h[1]["event"], {"kind": "rename", "from": "A", "to": "Alpha"})
+        self.assertIn({"kind": "added", "name": "B", "workspace": 2}, h[1]["changes"])
+        self.run_cli("rename", "Alpha", "A")
+        h2 = self.history()
+        self.assertEqual(h2[0]["event"], {"kind": "rename", "from": "Alpha", "to": "A"})
+        self.assertEqual(h2[1]["event"], {"kind": "delete", "name": "B"})
+        self.run_cli("restore", "2", "--keep-windows")
+        self.assertEqual([s["name"] for s in self.config()["space"]], ["Alpha", "B"])
+        code, pins_out, _ = self.run_cli("pins")
+        self.assertEqual([p["pattern"] for p in json.loads(pins_out)["pins"]], ["^kitty$"])
+
+    def test_delete_unknown_space_and_extra_flags_change_nothing(self):
+        self.write(self.space("A", 1, "foot"))
+        with open(self.sk.CONFIG) as f:
+            before = f.read()
+        self.use(FakeHyprland({1: ["foot"], 3: ["kitty"]}))
+        for args in (("Nope",), ("3",), ("A", "--print")):
+            code, _, _ = self.run_cli("delete", *args)
+            self.assertNotEqual(code, 0, args)
+        with open(self.sk.CONFIG) as f:
+            self.assertEqual(f.read(), before)
+        # The `remove` alias works, including deleting the last remaining space.
+        code, _, _ = self.run_cli("remove", "A")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.config().get("space", []), [])
 
     # ------------------------------------------------------- swap and move
 
