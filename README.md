@@ -24,8 +24,9 @@ omarchy bar move io.github.uaziz1.spacekeeper --after omarchy.workspaces
 
 Requirements: Omarchy with the Quickshell shell and Hyprland's Lua config
 (Omarchy 4.5+). Python 3 comes with Omarchy; nothing else is needed.
-Optional: `wtype` (`omarchy pkg add wtype`), so a reset can confirm a
-browser's "close all tabs?" dialog for you.
+Optional: if the `wtype` package is installed, "Reopen fresh" confirms a
+browser's "close all tabs?" dialog for you; without it you click Close.
+Spacekeeper never installs anything itself.
 
 ## Use
 
