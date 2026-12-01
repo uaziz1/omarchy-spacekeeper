@@ -66,7 +66,18 @@ spacekeeper restore 3 --keep-windows
 omarchy-shell spacekeeper.panel history
 ```
 
-Keyboard: ↑/↓ to select, Enter to open, r to rename, Ctrl+↑/↓ to move, Esc to close.
+Keyboard, everywhere in the panel:
+
+| Key | Spaces view | History view |
+|---|---|---|
+| ↑ / ↓ | move between rows, and down into the buttons at the bottom | move between the option and the versions |
+| ← / → | move between a row's actions (open, rename, reset, save) or the bottom buttons | |
+| Enter / Space | do the selected action | toggle the option, or restore |
+| r / s / x | rename / save (snapshot) / reset the selected space | |
+| Ctrl+↑ / ↓ | move the selected space up or down one place | |
+| Esc | close | back to Spaces |
+
+Reset and Restore ask for a second press ("Close & reopen?", "Restore?") before they do anything.
 
 Right-click the bar icon to snapshot everything.
 

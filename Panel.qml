@@ -20,8 +20,17 @@ Panel {
 
   property var spaces: []        // from `spacekeeper status`: saved spaces and unsaved workspaces
   property bool configExists: false
+  // Keyboard cursor. Spaces view: rows first, then the four footer buttons;
+  // `part` is the action within a row. History view: -1 is the option, then
+  // the versions. A destructive action waits for a second press (confirmKey).
   property int cursor: 0
   property bool cursorActive: false
+  property int part: 0           // 0 open, 1 rename, 2 reset, 3 snapshot
+  property int hCursor: -1
+  property string confirmKey: ""
+  readonly property int footerCount: 4
+  readonly property bool inFooter: cursor >= spaces.length
+  readonly property int footerIndex: cursor - spaces.length
   property int editing: -1       // row whose name is being edited
   property real renamedAt: 0     // the Enter that saves a name must not also open the space
   property string view: "spaces" // "spaces" or "history"
@@ -119,7 +128,26 @@ Panel {
   onOpenedChanged: {
     editing = -1
     view = "spaces"
-    if (opened) { refresh(); cursorActive = false; cursor = Math.max(0, indexOfActive()) }
+    confirmKey = ""
+    if (opened) { refresh(); cursorActive = true; part = 0; cursor = Math.max(0, indexOfActive()) }
+  }
+
+  // Keys go to the panel's key catcher; after a rename or a view change, or a
+  // click on a control, focus is handed back to it so the keyboard keeps working.
+  function refocus() {
+    Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
+  }
+  onEditingChanged: if (editing < 0) refocus()
+  onViewChanged: { confirmKey = ""; refocus() }
+
+  Timer { id: confirmTimer; interval: 4000; onTriggered: root.confirmKey = "" }
+
+  // First press arms, second press within 4 s does it.
+  function confirmed(key) {
+    if (root.confirmKey === key) { root.confirmKey = ""; confirmTimer.stop(); return true }
+    root.confirmKey = key
+    confirmTimer.restart()
+    return false
   }
 
   // Window counts and unsaved workspaces follow Hyprland while the panel is up.
@@ -157,7 +185,11 @@ Panel {
     if (space.saved && space.open === 0) service(["up", keyOf(space)])
   }
 
-  function resetSpace(space) { root.close(); service(["reset", keyOf(space)]) }
+  function resetSpace(space) {
+    if (!confirmed("reset:" + keyOf(space))) return
+    root.close()
+    service(["reset", keyOf(space)])
+  }
   function snapshotSpace(space) { service(["snapshot", keyOf(space)]); refreshLater.restart() }
 
   function startRename(index) { root.editing = root.editing === index ? -1 : index }
@@ -183,7 +215,7 @@ Panel {
   // same monitor. The list is updated at once, so pressing again before the
   // engine reports back acts on the right rows.
   function swapWithNeighbour(dy) {
-    if (!root.cursorActive) { root.cursorActive = true; return }
+    root.cursorActive = true
     var other = root.cursor + dy
     if (other < 0 || other >= root.spaces.length) return
     var a = root.spaces[root.cursor], b = root.spaces[other]
@@ -196,10 +228,11 @@ Panel {
     root.cursor = other
   }
 
-  function showHistory() { root.view = "history"; root.editing = -1; root.loadHistory() }
+  function showHistory() { root.view = "history"; root.editing = -1; root.hCursor = -1; root.loadHistory() }
   function showSpaces() { root.view = "spaces" }
 
   function restoreVersion(version) {
+    if (!confirmed("restore:" + version.id)) return
     service([root.putWindowsBack ? "restore" : "restoreKeepWindows", String(version.id)])
   }
 
@@ -224,15 +257,74 @@ Panel {
   function snapshotAll() { service(["snapshotAll"]); refreshLater.restart() }
   function editConfig() { root.close(); Quickshell.execDetached(["omarchy-launch-editor", root.configPath]) }
 
-  function moveCursor(delta) {
-    if (spaces.length === 0) return
-    if (!cursorActive) { cursorActive = true; return }
-    cursor = Math.max(0, Math.min(spaces.length - 1, cursor + delta))
+  // ---------------------------------------------------------- keyboard
+
+  function moveCursor(dx, dy) {
+    root.cursorActive = true
+    root.confirmKey = ""
+    if (root.view === "history") {
+      if (dy !== 0) root.hCursor = Math.max(-1, Math.min(root.versions.length - 1, root.hCursor + dy))
+      return
+    }
+    if (dy !== 0) {
+      root.part = 0
+      if (root.inFooter) {
+        if (dy < 0 && root.spaces.length > 0) root.cursor = root.spaces.length - 1
+      } else {
+        root.cursor = Math.max(0, Math.min(root.spaces.length, root.cursor + dy))
+      }
+    } else if (dx !== 0) {
+      if (root.inFooter) {
+        root.cursor = root.spaces.length + Math.max(0, Math.min(root.footerCount - 1, root.footerIndex + dx))
+      } else {
+        var parts = rowParts(root.spaces[root.cursor])
+        var at = Math.max(0, parts.indexOf(root.part))
+        root.part = parts[Math.max(0, Math.min(parts.length - 1, at + dx))]
+      }
+    }
   }
+
+  function rowParts(space) { return space && space.saved ? [0, 1, 2, 3] : [0, 1, 3] }
 
   function activateCursor() {
     if (root.editing >= 0 || Date.now() - root.renamedAt < 500) return
-    if (root.cursorActive && root.spaces[root.cursor]) root.openSpace(root.spaces[root.cursor])
+    if (root.view === "history") {
+      if (root.hCursor < 0) root.putWindowsBack = !root.putWindowsBack
+      else if (root.versions[root.hCursor] && root.versions[root.hCursor].id !== "now") root.restoreVersion(root.versions[root.hCursor])
+      return
+    }
+    if (root.inFooter) {
+      var i = root.footerIndex
+      if (i === 0 && root.configExists) root.openAll()
+      else if (i === 1) root.snapshotAll()
+      else if (i === 2 && root.configExists) root.showHistory()
+      else if (i === 3 && root.configExists) root.editConfig()
+      return
+    }
+    var space = root.spaces[root.cursor]
+    if (!space) return
+    if (root.part === 1) root.startRename(root.cursor)
+    else if (root.part === 2) root.resetSpace(space)
+    else if (root.part === 3) root.snapshotSpace(space)
+    else root.openSpace(space)
+  }
+
+  function rowKey(text) {
+    if (root.view !== "spaces" || root.inFooter) return
+    var space = root.spaces[root.cursor]
+    if (!space) return
+    if (text === "r") root.startRename(root.cursor)
+    else if (text === "s") root.snapshotSpace(space)
+  }
+
+  function resetKey() {
+    if (root.view !== "spaces" || root.inFooter) return
+    var space = root.spaces[root.cursor]
+    if (space && space.saved) { root.part = 2; root.resetSpace(space) }
+  }
+
+  function hasRowCursor(index, part) {
+    return root.view === "spaces" && root.cursorActive && root.editing < 0 && root.cursor === index && root.part === part
   }
 
   // -------------------------------------------------------------- bar
@@ -281,10 +373,11 @@ Panel {
       // While a name is being typed every key goes to the text field.
       blocked: root.editing >= 0
       reorderable: true
-      onMoveRequested: function(dx, dy) { if (dy !== 0 && root.view === "spaces") root.moveCursor(dy) }
-      onReorderRequested: function(dy) { if (root.view === "spaces") root.swapWithNeighbour(dy) }
-      onTextKey: function(text, modifiers) { if (text === "r" && root.cursorActive) root.startRename(root.cursor) }
-      onActivateRequested: if (root.view === "spaces") root.activateCursor()
+      onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
+      onReorderRequested: function(dy) { if (root.view === "spaces" && !root.inFooter) root.swapWithNeighbour(dy) }
+      onTextKey: function(text, modifiers) { root.rowKey(text) }
+      onDeleteRequested: root.resetKey()
+      onActivateRequested: root.activateCursor()
       onCloseRequested: {
         if (root.editing >= 0) root.editing = -1
         else if (root.view === "history") root.showSpaces()
@@ -347,7 +440,7 @@ Panel {
               readonly property bool saved: modelData.saved === true
               readonly property bool here: modelData.id === root.activeId
               readonly property bool editing: root.editing === index
-              readonly property bool hot: rowMouse.containsMouse || (root.cursorActive && root.cursor === index)
+              readonly property bool hot: rowMouse.containsMouse || (root.cursorActive && root.view === "spaces" && root.cursor === index)
               width: parent.width
               implicitHeight: Style.space(36)
               z: grip.drag.active ? 10 : 0
@@ -398,9 +491,10 @@ Panel {
                   color: grip.drag.active ? Commons.Color.popups.background
                     : row.here ? Style.selectedFillFor(root.fg, Commons.Color.accent)
                     : row.hot ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
-                  // A swap target gets a box; a move shows the line instead.
-                  border.width: drop.containsDrag && !grip.drag.active && drop.drag.source && drop.drag.source.swapOnly
-                    ? Math.max(1, Style.space(2)) : 0
+                  // A swap target gets a box; a move shows the line instead. The
+                  // keyboard cursor is a ring, visible on the current row too.
+                  border.width: (drop.containsDrag && !grip.drag.active && drop.drag.source && drop.drag.source.swapOnly)
+                    || root.hasRowCursor(row.index, 0) ? Math.max(1, Style.space(2)) : 0
                   border.color: Commons.Color.accent
                 }
 
@@ -412,7 +506,7 @@ Panel {
                   enabled: !row.editing
                   cursorShape: Qt.PointingHandCursor
                   onClicked: root.openSpace(row.modelData)
-                  onEntered: { root.cursorActive = true; root.cursor = row.index }
+                  onEntered: { root.cursor = row.index; root.part = 0 }
                 }
 
                 PlainLabel {
@@ -482,7 +576,8 @@ Panel {
                   iconText: "󰏫"
                   iconSize: Style.font.bodySmall
                   opacity: row.hot ? 0.9 : 0.4
-                  tooltipText: row.saved ? strings.t("row.rename", "Rename (r)") : strings.t("row.name", "Name it and save it as a space")
+                  hasCursor: root.hasRowCursor(row.index, 1)
+                  tooltipText: row.saved ? strings.t("row.rename", "Rename (r)") : strings.t("row.name", "Name it and save it as a space (r)")
                   foreground: root.fg
                   fontFamily: root.fontFamily
                   onClicked: root.startRename(row.index)
@@ -533,19 +628,26 @@ Panel {
                   }
 
                   Button {
+                    readonly property bool arming: root.confirmKey === "reset:" + root.keyOf(row.modelData)
                     visible: row.saved
                     iconText: "󰑓"
-                    tooltipText: strings.t("row.reset", "Reset: close its windows and open them again")
+                    text: arming ? strings.t("row.resetConfirm", "Close & reopen?") : ""
+                    bordered: arming
+                    accent: arming ? Commons.Color.urgent : Commons.Color.accent
+                    hasCursor: root.hasRowCursor(row.index, 2)
+                    tooltipText: arming ? "" : strings.t("row.reset", "Reset (x): close its windows and open them again")
                     foreground: root.fg
                     fontFamily: root.fontFamily
+                    fontSize: Style.font.caption
                     onClicked: root.resetSpace(row.modelData)
                   }
 
                   Button {
                     iconText: "󰄀"
+                    hasCursor: root.hasRowCursor(row.index, 3)
                     tooltipText: row.saved
-                      ? strings.t("row.snapshot", "Snapshot: save what is open on it now")
-                      : strings.t("row.save", "Save it as a space")
+                      ? strings.t("row.snapshot", "Snapshot (s): save what is open on it now")
+                      : strings.t("row.save", "Save it as a space (s)")
                     foreground: root.fg
                     fontFamily: root.fontFamily
                     onClicked: root.snapshotSpace(row.modelData)
@@ -581,7 +683,8 @@ Panel {
           foreground: root.fg
           fontFamily: root.fontFamily
           titleSize: Style.font.body
-          onClicked: root.putWindowsBack = !root.putWindowsBack
+          hasCursor: root.view === "history" && root.cursorActive && root.hCursor === -1
+          onClicked: { root.hCursor = -1; root.putWindowsBack = !root.putWindowsBack; root.refocus() }
         }
 
         PlainLabel {
@@ -622,12 +725,15 @@ Panel {
                 radius: Style.cornerRadius
                 color: version.current ? Style.selectedFillFor(root.fg, Commons.Color.accent)
                   : versionMouse.containsMouse ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+                border.width: root.cursorActive && root.hCursor === version.index ? Math.max(1, Style.space(2)) : 0
+                border.color: Commons.Color.accent
               }
 
               MouseArea {
                 id: versionMouse
                 anchors.fill: parent
                 hoverEnabled: true
+                onEntered: root.hCursor = version.index
 
                 PanelToolTip {
                   visible: versionMouse.containsMouse
@@ -684,13 +790,16 @@ Panel {
 
               Button {
                 id: restoreButton
+                readonly property bool arming: root.confirmKey === "restore:" + version.modelData.id
                 visible: !version.current
                 anchors.right: parent.right
                 anchors.rightMargin: Style.space(4)
                 anchors.verticalCenter: parent.verticalCenter
                 iconText: "󰦛"
-                text: strings.t("history.restore", "Restore")
+                text: arming ? strings.t("history.restoreConfirm", "Restore?") : strings.t("history.restore", "Restore")
                 bordered: true
+                accent: arming ? Commons.Color.urgent : Commons.Color.accent
+                hasCursor: root.cursorActive && root.hCursor === version.index
                 foreground: root.fg
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
@@ -715,6 +824,8 @@ Panel {
 
             Button {
               enabled: root.configExists
+              hasCursor: root.cursorActive && root.view === "spaces" && root.cursor === root.spaces.length
+              CursorRing { shown: parent.hasCursor }
               iconText: "󰐊"
               text: strings.t("footer.openAll", "Open all")
               bordered: true
@@ -724,6 +835,8 @@ Panel {
               onClicked: root.openAll()
             }
             Button {
+              hasCursor: root.cursorActive && root.view === "spaces" && root.cursor === root.spaces.length + 1
+              CursorRing { shown: parent.hasCursor }
               iconText: "󰄀"
               text: strings.t("footer.snapshotAll", "Snapshot all")
               bordered: true
@@ -734,6 +847,8 @@ Panel {
             }
             Button {
               enabled: root.configExists
+              hasCursor: root.cursorActive && root.view === "spaces" && root.cursor === root.spaces.length + 2
+              CursorRing { shown: parent.hasCursor }
               iconText: "󰋚"
               text: strings.t("footer.history", "History")
               bordered: true
@@ -748,6 +863,8 @@ Panel {
             anchors.right: parent.right
             anchors.verticalCenter: footerButtons.verticalCenter
             enabled: root.configExists
+            hasCursor: root.cursorActive && root.view === "spaces" && root.cursor === root.spaces.length + 3
+            CursorRing { shown: parent.hasCursor }
             iconText: "󰈙"
             tooltipText: strings.t("footer.edit", "Edit the config file")
             foreground: root.fg
@@ -757,6 +874,19 @@ Panel {
         }
       }
     }
+  }
+
+  // The keyboard cursor on a button: an accent ring just outside it (a
+  // bordered button's own hover fill is too faint to follow).
+  component CursorRing: Rectangle {
+    property bool shown: false
+    visible: shown
+    anchors.fill: parent
+    anchors.margins: -Style.space(3)
+    radius: Style.cornerRadius + Style.space(3)
+    color: "transparent"
+    border.width: Math.max(1, Style.space(2))
+    border.color: Commons.Color.accent
   }
 
   component PlainLabel: Text {
