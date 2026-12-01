@@ -65,13 +65,22 @@ pin = ["slack"]              # window classes (regex) that always open here
     app = "slack"            # command to start it
     class = "^Slack$"        # how to recognise its window (regex)
     new = false              # true = always start a fresh one (terminals)
+    # cwd = "/path/to/dir"   # optional working directory for relative commands
 ```
 
 ## Behaviour
 
 - **up [space…]**: for each space whose workspace has none of its windows:
-  focus the workspace, start windows one at a time, group them (first window
-  toggles a group, later ones join it), in file order. An app already open
+  focus the workspace, start windows (launching non-conflicting entries in a
+  group in parallel waves while keeping same-class and same-browser launches
+  sequential), and group them (first window toggles a group, later ones join
+  it) in file order. Launch failures (missing commands or non-zero exit) stop
+  waiting immediately and print the error instead of waiting the full timeout;
+  per-window and total elapsed times are printed. After cold-starting a
+  browser, Spacekeeper waits for its `SingletonSocket` and a short settle
+  window before launching the next window of the same browser. Broken saved
+  commands (such as bare `sweeflow` or rewritten single-string Chromium PWA
+  cmdlines) are repaired on the fly when possible. An app already open
   elsewhere is moved, not restarted (unless `new = true`). Skips spaces that
   are already open. Opening everything ends on the lowest workspace.
 - **reset space**: close that space's windows on its workspace and open it
@@ -88,15 +97,25 @@ pin = ["slack"]              # window classes (regex) that always open here
   title; popups ignored and ambiguous `New Tab` windows left unmatched so
   one workspace cannot steal another's tabs). Warns if a browser window's
   tabs are an exact repetition (such as after a cold start with "Continue
-  where you left off"). A space whose workspace has none
-  of its windows follows them to another workspace only when that workspace
-  holds at least half of the windows that identify the space: browser
-  windows of the same browser and profile with at least half the saved tabs,
-  and apps without `new = true`. Terminals and other `new = true` apps never
-  count (one terminal looks like any other), so a terminal-only space never
-  follows; it is kept as it was. Occupied workspaces no space covers become
-  new `Workspace N` spaces (snapshot-all only). Unknown apps are saved from their
-  command line with `new = true`.
+  where you left off"). Transient dialogs (`hyprland-dialog`, portals,
+  polkit, pinentry, parented floating dialogs) are ignored. A space whose
+  workspace has none of its windows follows them to another workspace only
+  when that workspace holds at least half of the windows that identify the
+  space: browser windows of the same browser and profile with at least half
+  the saved tabs, and apps without `new = true`. Terminals and other
+  `new = true` apps never count (one terminal looks like any other), so a
+  terminal-only space never follows; it is kept as it was. Occupied
+  workspaces no space covers become new `Workspace N` spaces (snapshot-all
+  only). Unknown apps are resolved in order of trust: known class patterns
+  (Sweeflow, Chromium-family PWAs, web apps), matching `.desktop` entries,
+  packaging/server hints (`APPIMAGE`, Flatpak, Snap, Steam, server-mode
+  daemons), and a validated `/proc/<pid>/cmdline` fallback (adding `cwd` for
+  relative commands); unrunnable commands are left out and reported.
+  Multi-window single-process apps are deduplicated by window address rather
+  than PID and only collapsed when the command reopens all windows at once
+  (or `new = false`). Saved tab URLs that redirected to an SSO/login page
+  keep their previous URL, and removed entries are listed in the snapshot
+  output.
 - **Unsaved workspaces**: `status` also lists occupied workspaces no space covers; `snapshot N` and `rename N name` save such a workspace as a new space, and `swap` accepts a bare workspace number.
 - **rename space name**: names are unique (case-insensitive); the group
   that carried the old name is renamed with it.

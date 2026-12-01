@@ -168,18 +168,32 @@ pin = ['^Slack$']            # window classes that always open here
     [[space.group.window]]
     app = 'foot'
     class = '^foot$'
-    new = true               # always start a fresh one (terminals)
+    new = true               # always start a fresh one (terminals); false = single-instance
+    # cwd = '/path/to/dir'   # optional working directory for relative commands
 ```
 
 Saving keeps the exact page you were on (a specific email or calendar
-week, say). Change those to home pages if you prefer.
+week, say), unless a saved tab has redirected to an SSO or login page, in
+which case the previous URL is kept. Change saved URLs to home pages if you
+prefer. When saving removes entries from a space, the result says which ones
+were dropped (and History lets you bring them back).
 
 ## How it works
 
-- **Opening a space**: Spacekeeper goes to the workspace, starts each window
-  in turn and groups them, in the config's order. A space with any of its
-  windows already open is left alone, and an app that is already running
-  elsewhere is moved there rather than started twice (unless `new = true`).
+- **Opening a space**: Spacekeeper goes to the workspace, starts windows
+  (non-conflicting apps in a group launch together and group in the config's
+  order; a cold-started browser settles before the next window of the same
+  browser starts). Commands that fail immediately report the error right away
+  instead of waiting for a timeout. A space with any of its windows already
+  open is left alone, and an app that is already running elsewhere is moved
+  there rather than started twice (unless `new = true`).
+- **Saving apps**: Spacekeeper resolves relaunch commands in order of trust —
+  known patterns (Sweeflow, Chromium-family PWAs and web apps), matching
+  `.desktop` files, packaging/server hints (AppImage, Flatpak, Snap, Steam,
+  `foot --server`, `emacs --daemon`), and finally a validated `/proc` command
+  line (recording `cwd` for relative commands). Transient dialogs (like
+  `hyprland-dialog`, portals and polkit prompts) are skipped, and
+  multi-window single-process apps keep all of their windows.
 - **Browsers**: each window is started with `--profile-directory` and
   `--new-window <tabs>`, so your existing profiles keep their logins.
   Chromium-based browsers only for now (Brave, Chromium, Chrome, Edge,

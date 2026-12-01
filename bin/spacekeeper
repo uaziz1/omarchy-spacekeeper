@@ -22,13 +22,16 @@
 A space is named by its name (any case) or its workspace number.
 Config: ~/.config/omarchy/spacekeeper.toml
 """
-import difflib, fcntl, glob, json, os, re, shlex, shutil, struct, subprocess, sys, time, tomllib
+import difflib, fcntl, glob, json, os, re, shlex, shutil, struct, subprocess, sys, time, tomllib, urllib.parse
 
 HOME = os.path.expanduser("~")
 CONFIG = os.environ.get("SPACEKEEPER_CONFIG") or os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "omarchy", "spacekeeper.toml")
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "omarchy", "monitor-workspaces")
 WAIT = 20          # seconds to wait for a window to appear
+POLL = 0.15        # seconds between client polls while waiting for a window
+SETTLE = 0.2       # brief settle after a new window appears
+BROWSER_COLD_SETTLE = 1.5  # seconds after cold-starting a browser before next launch of same browser
 KEEP_BACKUPS = 10
 
 # Chromium-family browsers share profiles, command line and session format.
@@ -41,6 +44,41 @@ BROWSERS = {
     "vivaldi":  {"bins": ["vivaldi-stable", "vivaldi"], "dir": "~/.config/vivaldi", "class": "vivaldi-stable", "webapp": "vivaldi"},
 }
 WEBAPP_RE = re.compile(r"^(?:brave|chrome|chromium|msedge|vivaldi)-(.+?)__")
+PWA_RE = re.compile(r"^(brave|chrome|chromium|msedge|vivaldi)-([a-z0-9]{32})-(.+)$")
+CRX_RE = re.compile(r"^crx_([a-z0-9]{32})$")
+SWEEFLOW_RE = re.compile(r"^sweeflow-(.+)$")
+
+TRANSIENT_CLASSES = [
+    re.compile(p, re.IGNORECASE) for p in (
+        r"^hyprland-dialog$",
+        r"^hyprland-share-picker$",
+        r"^hyprland-donate-screen$",
+        r"^xdg-desktop-portal(?:-.*)?$",
+        r"^org\.freedesktop\.impl\.portal\.",
+        r"^polkit-",
+        r"^hyprpolkitagent$",
+        r"^org\.kde\.polkit-kde-authentication-agent",
+        r"^(?:lxqt|mate|xfce)-polkit",
+        r"^gcr-prompter$",
+        r"^pinentry(?:-.*)?$",
+        r"^(?:ssh|kssh|x11-ssh)-askpass$",
+    )
+]
+
+BAD_CMD_BASENAMES = {"wine-preloader", "wine64-preloader", "wineserver", "waypipe", "wezterm-mux-server"}
+BAD_CMD_PREFIXES = ("/tmp/.mount_", "/app/bin/", "/snap/")
+BAD_CMD_FLAGS = {"--gapplication-service", "--server", "--daemon", "--fg-daemon", "--bg-daemon"}
+TERMINAL_BASENAMES = {
+    "foot", "footclient", "kitty", "alacritty", "ghostty", "wezterm", "wezterm-gui",
+    "konsole", "gnome-terminal", "xfce4-terminal", "tilix", "terminator", "urxvt", "xterm",
+    "xdg-terminal-exec",
+}
+INTERPRETERS = {
+    "python", "python3", "node", "nodejs", "ruby", "bash", "sh", "zsh", "fish",
+    "perl", "php", "uv", "bun", "deno", "java", "dotnet", "go", "cargo",
+    "npm", "pnpm", "yarn", "npx", "tsx", "ts-node", "lua", "tclsh", "wish",
+}
+FIELD_CODE_RE = re.compile(r"%(%|.)")
 
 
 def die(msg, code=1):
@@ -438,10 +476,57 @@ def confirm_close(addr):
     return True
 
 
-def launch(cmd):
+class Launch:
+    """Tracks a launched process so non-zero exits stop waiting immediately."""
+
+    def __init__(self, proc=None, error=None):
+        self.proc = proc
+        self.error = error
+
+    def poll_error(self):
+        if self.error:
+            return self.error
+        if self.proc is None:
+            return None
+        rc = self.proc.poll()
+        if rc is None or rc == 0:
+            return None
+        self.error = f"exited with status {rc}"
+        return self.error
+
+    def close(self):
+        pass
+
+
+def launch(cmd, cwd=None):
+    if not cmd:
+        return Launch(error="empty command")
+    cmd = list(cmd)
+    if cwd and not os.path.isdir(cwd):
+        return Launch(error=f"working directory not found: {cwd}")
+    work_dir = cwd or None
+    if not cmd[0].endswith(".desktop"):
+        if "/" in cmd[0] and not os.path.isabs(cmd[0]):
+            cmd[0] = os.path.normpath(os.path.join(work_dir or HOME, cmd[0]))
+        if not executable_ok(cmd[0], work_dir):
+            return Launch(error=f"command not found: {cmd[0]}")
+        if os.path.basename(cmd[0]) == "env":
+            prog, _, env_cwd = _unwrap_env(cmd)
+            if prog and not executable_ok(prog, env_cwd or work_dir):
+                return Launch(error=f"command not found: {prog}")
     runner = ["uwsm-app", "--"] if shutil_which("uwsm-app") else []
-    subprocess.Popen(["setsid", "-f", *runner, *cmd], stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        proc = subprocess.Popen(
+            [*runner, *cmd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            cwd=work_dir,
+        )
+    except OSError as e:
+        return Launch(error=str(e))
+    return Launch(proc=proc)
 
 
 def shutil_which(name):
@@ -449,22 +534,15 @@ def shutil_which(name):
     return which(name)
 
 
-def wait_new(before, pattern):
-    deadline = time.time() + WAIT
-    while time.time() < deadline:
-        time.sleep(0.4)
-        for c in clients():
-            if c["address"] not in before and re.search(pattern, c["class"]):
-                time.sleep(0.6)
-                return c["address"]
-    return None
-
-
 def join_group(addr, head):
     c = client(addr)
     if not c or head in (c.get("grouped") or []):
         return True
     focus(addr)
+    # If addr spawned inside a different group, pop it out before probing directions.
+    if c.get("grouped"):
+        dispatch("hl.dsp.window.move({ out_of_group = true })")
+        time.sleep(0.25)
     for d in ("l", "r", "u", "d"):
         dispatch(f'hl.dsp.window.move({{ into_group = "{d}" }})')
         time.sleep(0.25)
@@ -799,53 +877,278 @@ def browser_restores_on_startup(bname, b, profile_dir):
     return restores and bool(session_windows(b, profile_dir))
 
 
-def open_window(w, wid):
+_DEFAULT_WEBAPP_BROWSER = None
+
+
+def default_webapp_browser():
+    global _DEFAULT_WEBAPP_BROWSER
+    if _DEFAULT_WEBAPP_BROWSER is not None:
+        return _DEFAULT_WEBAPP_BROWSER
+    raw = ""
+    if shutil_which("omarchy-cmd-default-browser"):
+        try:
+            raw = subprocess.run(["omarchy-cmd-default-browser"], capture_output=True, text=True, timeout=2).stdout.strip().lower()
+        except (OSError, subprocess.SubprocessError):
+            raw = ""
+    if raw.startswith("brave"):
+        _DEFAULT_WEBAPP_BROWSER = "brave"
+    elif raw.startswith("google-chrome"):
+        _DEFAULT_WEBAPP_BROWSER = "chrome"
+    elif raw.startswith("microsoft-edge"):
+        _DEFAULT_WEBAPP_BROWSER = "edge"
+    elif raw.startswith("vivaldi"):
+        _DEFAULT_WEBAPP_BROWSER = "vivaldi"
+    else:
+        _DEFAULT_WEBAPP_BROWSER = "chromium"
+    return _DEFAULT_WEBAPP_BROWSER
+
+
+def window_browser(w):
+    """Return the BROWSERS key this window entry uses, or '' if not a Chromium browser."""
     if "browser" in w:
-        b = browser(w["browser"])
+        b = str(w["browser"]).lower()
+        return b if b in BROWSERS else ""
+    if "app" in w:
+        try:
+            argv = shlex.split(w["app"])
+        except ValueError:
+            argv = []
+        prog, _, _ = _unwrap_env(argv)
+        base = os.path.basename(prog)
+        if base == "omarchy-launch-webapp":
+            return default_webapp_browser()
+        for bname, b in BROWSERS.items():
+            if base in b["bins"]:
+                return bname
+        cls = literal_class(w.get("class") or "")
+        pm = PWA_RE.match(cls)
+        if pm:
+            return _detect_pwa_browser(pm.group(1), "", argv)
+        if CRX_RE.match(cls):
+            return _detect_pwa_browser("", "", argv)
+    return ""
+
+
+def _singleton_lock_alive(bdir):
+    """If SingletonLock points to <host>-<pid>, return False when that PID is gone."""
+    lock = os.path.join(bdir, "SingletonLock")
+    if not os.path.lexists(lock):
+        return True
+    try:
+        target = os.readlink(lock)
+    except OSError:
+        return True
+    m = re.search(r"-(\d+)$", target)
+    if not m:
+        return True
+    return os.path.exists(f"/proc/{m.group(1)}")
+
+
+def browser_running(bname, cl=None):
+    b = browser(bname)
+    if not b:
+        return False
+    sock = os.path.join(b["dir"], "SingletonSocket")
+    if os.path.exists(sock) and _singleton_lock_alive(b["dir"]):
+        return True
+    cl = clients() if cl is None else cl
+    prefix = b["webapp"] + "-"
+    return any(c["class"] == b["class"] or c["class"].startswith(prefix) for c in cl)
+
+
+def wait_browser_settled(bname, settle_until):
+    """Wait until a cold-started browser's SingletonSocket exists and the
+    post-map settle period has elapsed before launching another window of it."""
+    if not bname or not settle_until:
+        return
+    until = settle_until.pop(bname, 0)
+    if not until:
+        return
+    b = browser(bname)
+    sock = os.path.join(b["dir"], "SingletonSocket") if b else ""
+    if b and os.path.isdir(b["dir"]):
+        sock_deadline = max(until, time.time() + 5.0)
+        while time.time() < sock_deadline and not (os.path.exists(sock) and _singleton_lock_alive(b["dir"])):
+            time.sleep(POLL)
+    rem = until - time.time()
+    if rem > 0:
+        time.sleep(rem)
+
+
+def prepare_window(w, wid, cl, dentries=None, claimed_existing=None):
+    """Build a launch/move plan for one window entry."""
+    claimed = claimed_existing if claimed_existing is not None else set()
+    if "browser" in w:
+        bname = str(w["browser"]).lower()
+        b = browser(bname)
         if not b:
-            print(f"  ! unknown browser '{w['browser']}' (supported: {', '.join(BROWSERS)})")
-            return None
+            return {"status": "error", "error": f"unknown browser '{w['browser']}' (supported: {', '.join(BROWSERS)})"}
         exe = next((x for x in b["bins"] if shutil_which(x)), None)
         if not exe:
-            print(f"  ! {w['browser']} is not installed")
-            return None
+            return {"status": "error", "error": f"{w['browser']} is not installed"}
         prof = profiles(b).get(str(w.get("profile", "Default")).lower())
         if not prof:
-            print(f"  ! {w['browser']} has no profile called '{w.get('profile')}'")
-            return None
+            return {"status": "error", "error": f"{w['browser']} has no profile called '{w.get('profile')}'"}
         tabs = [str(t) for t in w.get("tabs", [])]
-        before = {c["address"] for c in clients()}
-        if tabs and browser_restores_on_startup(str(w["browser"]).lower(), b, prof):
+        if tabs and browser_restores_on_startup(bname, b, prof):
             print(f"  ! {w['browser']} {w.get('profile')}: 'Continue where you left off' may restore previous tabs alongside these; set 'On startup' to 'Open the New Tab page' to avoid duplicates")
-        launch([exe, f"--profile-directory={prof}", "--new-window", *tabs])
-        addr = wait_new(before, "^" + re.escape(b["class"]) + "$")
         label = f"{w['browser']} {w.get('profile')}: {tabs[0] if tabs else 'new window'}"
-    elif "app" in w:
+        return {
+            "status": "launch",
+            "cmd": [exe, f"--profile-directory={prof}", "--new-window", *tabs],
+            "cwd": None,
+            "pattern": "^" + re.escape(b["class"]) + "$",
+            "label": label,
+            "browser": bname,
+            "conflict_key": ("browser", bname),
+        }
+    if "app" in w:
+        w = repair_app(w, dentries)
         pattern = w.get("class") or ""
-        existing = [] if w.get("new") else [c for c in clients() if pattern and re.search(pattern, c["class"])]
+        existing = [] if w.get("new") else [
+            c for c in cl if c["address"] not in claimed and pattern and re.search(pattern, c["class"])
+        ]
         if existing:
-            addr = existing[0]["address"]
-            label = f"{w['app']} (already open, moved here)"
+            claimed.add(existing[0]["address"])
+            extras = []
             for extra in existing[1:]:
-                move_to(extra["address"], wid)
+                claimed.add(extra["address"])
+                extras.append(extra["address"])
+            return {
+                "status": "existing",
+                "addr": existing[0]["address"],
+                "extras": extras,
+                "label": f"{w['app']} (already open, moved here)",
+            }
+        try:
+            cmd = shlex.split(w["app"])
+        except ValueError as e:
+            return {"status": "error", "error": f"bad command '{w['app']}': {e}"}
+        bname = window_browser(w)
+        pat = pattern or "."
+        conflict_key = ("any",) if pat == "." else (("browser", bname) if bname else ("pattern", pat))
+        return {
+            "status": "launch",
+            "cmd": cmd,
+            "cwd": w.get("cwd"),
+            "pattern": pat,
+            "label": w["app"],
+            "browser": bname,
+            "conflict_key": conflict_key,
+        }
+    return {"status": "error", "error": f"a window needs browser or app: {w}"}
+
+
+def _items_conflict(a, b):
+    if a["conflict_key"] == ("any",) or b["conflict_key"] == ("any",):
+        return True
+    if a["conflict_key"] == b["conflict_key"]:
+        return True
+    p1, p2 = a["pattern"], b["pattern"]
+    l1, l2 = literal_class(p1), literal_class(p2)
+    if not l1 and not l2:
+        return True
+    try:
+        if l1 and re.search(p2, l1):
+            return True
+        if l2 and re.search(p1, l2):
+            return True
+    except re.error:
+        return True
+    return False
+
+
+def _split_waves(items):
+    """Group launch items into sequential waves of non-conflicting entries."""
+    waves = []
+    for item in items:
+        placed = False
+        for wave in waves:
+            if any(_items_conflict(x, item) for x in wave):
+                continue
+            wave.append(item)
+            placed = True
+            break
+        if not placed:
+            waves.append([item])
+    return waves
+
+
+def wait_launches(wave, before, settle_until=None):
+    """Wait for all launched items in a wave to map or fail fast."""
+    taken = set(before)
+    pending = []
+    for item in wave:
+        ln = item["launch"]
+        if ln.error:
+            item["error"] = ln.error
+            item["elapsed"] = time.time() - item["t0"]
+            ln.close()
         else:
-            before = {c["address"] for c in clients()}
-            launch(shlex.split(w["app"]))
-            addr = wait_new(before, pattern or ".")
-            label = w["app"]
-    else:
-        print(f"  ! a window needs browser or app: {w}")
-        return None
-    if not addr:
-        print(f"  ! timed out waiting for {label}")
-        return None
-    move_to(addr, wid)
-    print(f"  + {label}")
-    return addr
+            pending.append(item)
+    if not pending:
+        return
+    deadline = time.time() + WAIT
+    any_found = False
+    while pending:
+        time.sleep(POLL)
+        cur = clients()
+        still = []
+        for item in pending:
+            found = None
+            for c in cur:
+                if c["address"] not in taken and re.search(item["pattern"], c["class"]):
+                    found = c["address"]
+                    break
+            if found:
+                taken.add(found)
+                item["addr"] = found
+                item["elapsed"] = time.time() - item["t0"]
+                item["launch"].close()
+                any_found = True
+                if item.get("was_cold") and item.get("browser") and settle_until is not None:
+                    settle_until[item["browser"]] = time.time() + BROWSER_COLD_SETTLE
+                continue
+            err = item["launch"].poll_error()
+            if err:
+                item["error"] = err
+                item["elapsed"] = time.time() - item["t0"]
+                item["launch"].close()
+                continue
+            still.append(item)
+        pending = still
+        if pending and time.time() >= deadline:
+            for item in pending:
+                item["error"] = "timed out"
+                item["elapsed"] = time.time() - item["t0"]
+                item["launch"].close()
+            break
+    if any_found:
+        time.sleep(SETTLE)
+
+
+def _run_launch_wave(wave, settle_until=None):
+    # Wait for any cold-started browsers BEFORE snapshotting `clients()` so
+    # windows that map during the settle sleep aren't misattributed.
+    for item in wave:
+        bname = item.get("browser")
+        if bname:
+            wait_browser_settled(bname, settle_until)
+    cl = clients()
+    before = {c["address"] for c in cl}
+    for item in wave:
+        bname = item.get("browser")
+        item["was_cold"] = (not browser_running(bname, cl)) if bname else False
+        item["t0"] = time.time()
+        item["launch"] = launch(item["cmd"], cwd=item.get("cwd"))
+    wait_launches(wave, before, settle_until)
 
 
 def up(cfg, spaces, force=False):
     opened = []
+    t_start = time.time()
+    settle_until = {}
+    dentries = load_desktop_entries()
     for s in spaces:
         wid = ws_id(s)
         if not s["groups"]:
@@ -855,34 +1158,73 @@ def up(cfg, spaces, force=False):
             continue
         print(f"{s['name']} (workspace {s['workspace']}):")
         focus_ws(wid)
+        claimed_existing = set()
         for g in s["groups"]:
             wins = g["windows"]
-            head = last = None
-            for w in wins:
-                if last:
-                    focus(last)  # new windows join the focused group, after it
-                addr = open_window(w, wid)
-                if not addr:
-                    continue
+            cl = clients()
+            plans = [prepare_window(w, wid, cl, dentries=dentries, claimed_existing=claimed_existing) for w in wins]
+            for plan in plans:
+                if plan["status"] == "existing":
+                    move_to(plan["addr"], wid)
+                    for extra in plan["extras"]:
+                        move_to(extra, wid)
+            launch_plans = [p for p in plans if p["status"] == "launch"]
+            for wave in _split_waves(launch_plans):
+                _run_launch_wave(wave, settle_until)
+            addrs = []
+            for plan in plans:
+                if plan["status"] == "error":
+                    print(f"  ! {plan['error']}")
+                elif plan["status"] == "existing":
+                    print(f"  + {plan['label']}")
+                    addrs.append(plan["addr"])
+                elif plan.get("addr"):
+                    move_to(plan["addr"], wid)
+                    print(f"  + {plan['label']} ({plan.get('elapsed', 0.0):.1f}s)")
+                    addrs.append(plan["addr"])
+                else:
+                    err = plan.get("error") or "timed out"
+                    if err == "timed out":
+                        print(f"  ! timed out waiting for {plan['label']}")
+                    else:
+                        print(f"  ! {plan['label']}: {err}")
+            head = None
+            stragglers = []
+            for addr in addrs:
                 if head is None:
                     head = addr
                     c = client(addr)
-                    if c and c.get("grouped") and len(wins) > 1:
+                    # Always pop head out if it spawned inside a previously focused group.
+                    if c and c.get("grouped"):
                         focus(addr)
                         dispatch("hl.dsp.window.move({ out_of_group = true })")
                         time.sleep(0.3)
-                    if len(wins) > 1:
+                    if len(addrs) > 1:
                         c = client(addr)
                         if c and not c.get("grouped"):
                             focus(addr)
                             dispatch("hl.dsp.group.toggle()")
                             time.sleep(0.3)
                 elif not join_group(addr, head):
-                    print(f"  ! couldn't add that window to group '{g['name']}'")
-                last = addr
+                    stragglers.append(addr)
+            while stragglers:
+                nxt = []
+                progressed = False
+                for addr in stragglers:
+                    if join_group(addr, head):
+                        progressed = True
+                    else:
+                        nxt.append(addr)
+                stragglers = nxt
+                if not progressed:
+                    for _ in stragglers:
+                        print(f"  ! couldn't add that window to group '{g['name']}'")
+                    break
             if head:
                 focus(head)
         opened.append(s)
+    if opened:
+        print(f"Opened {len(opened)} space(s) in {time.time() - t_start:.1f}s")
     return opened
 
 
@@ -918,12 +1260,829 @@ def reset(cfg, spaces):
     up(cfg, ready, force=True)
 
 
-def proc_cmdline(pid):
+def _truthy_handle(v):
+    if v in (None, False, 0, ""):
+        return False
+    if isinstance(v, str) and re.fullmatch(r"0x0+", v.strip(), re.IGNORECASE):
+        return False
+    return True
+
+
+def is_transient(c):
+    """True for transient system dialogs/portals that should never be saved."""
+    cls = (c.get("class") or "").strip()
+    if not cls:
+        return True
+    if any(p.search(cls) for p in TRANSIENT_CLASSES):
+        return True
+    if c.get("floating"):
+        if any(_truthy_handle(c.get(k)) for k in ("transient", "transientFor", "parent", "modal")):
+            return True
+        if str(c.get("xdgTag") or "").lower() in ("dialog", "modal"):
+            return True
+    return False
+
+
+def proc_argv(pid):
+    if not pid or pid <= 0:
+        return []
     try:
-        args = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
-        return shlex.join(a.decode() for a in args if a)
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def proc_exe(pid):
+    if not pid or pid <= 0:
+        return ""
+    try:
+        return os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return ""
+
+
+def proc_environ(pid):
+    if not pid or pid <= 0:
+        return {}
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    return env
+
+
+def proc_cwd(pid):
+    if not pid or pid <= 0:
+        return ""
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
+
+
+def proc_cgroup(pid):
+    if not pid or pid <= 0:
+        return ""
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def proc_flatpak_id(pid):
+    if not pid or pid <= 0:
+        return ""
+    try:
+        with open(f"/proc/{pid}/root/.flatpak-info", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    section = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1]
+        elif section == "Application" and "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip() == "name":
+                return v.strip()
+    return ""
+
+
+def executable_ok(prog, cwd=None):
+    if not prog:
+        return False
+    if "/" in prog:
+        p = prog if os.path.isabs(prog) else (os.path.join(cwd, prog) if cwd else prog)
+        return os.path.isfile(p) and os.access(p, os.X_OK)
+    return bool(shutil_which(prog))
+
+
+def _unwrap_env(argv):
+    """Return (prog, rest_args, env_cwd) after stripping leading `env [flags] [VAR=VAL...]`."""
+    if not argv:
+        return "", [], None
+    if os.path.basename(argv[0]) != "env":
+        return argv[0], argv[1:], None
+    i, env_cwd = 1, None
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            i += 1
+            break
+        if a in ("-C", "--chdir") and i + 1 < len(argv):
+            env_cwd = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--chdir="):
+            env_cwd = a.split("=", 1)[1]
+            i += 1
+            continue
+        if a in ("-S", "--split-string") and i + 1 < len(argv):
+            try:
+                split_args = shlex.split(argv[i + 1])
+            except ValueError:
+                return "", [], env_cwd
+            prog, rest, sub_cwd = _unwrap_env(["env", *split_args, *argv[i + 2:]])
+            return prog, rest, sub_cwd or env_cwd
+        if a in ("-u", "--unset"):
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        if "=" in a and not a.startswith("="):
+            i += 1
+            continue
+        break
+    if i >= len(argv):
+        return "", [], env_cwd
+    return argv[i], argv[i + 1:], env_cwd
+
+
+def valid_argv(argv, cwd=None, check_exists=True):
+    """Validate that argv looks like a real, relaunchable command."""
+    if not argv:
+        return False
+    # Single-element argv containing spaces is Chromium/Electron's rewritten
+    # argv buffer unless that exact string is a real executable file path.
+    if len(argv) == 1 and " " in argv[0]:
+        if not executable_ok(argv[0], cwd):
+            return False
+    prog, rest, env_cwd = _unwrap_env(argv)
+    if not prog:
+        return False
+    if any(prog.startswith(p) for p in BAD_CMD_PREFIXES):
+        return False
+    base = os.path.basename(prog)
+    if base in BAD_CMD_BASENAMES:
+        return False
+    if base == "sweeflow" and (not rest or rest[0] != "launch"):
+        return False
+    for a in rest:
+        if (
+            a.startswith("--type=")
+            or a in BAD_CMD_FLAGS
+            or a.startswith(("--daemon=", "--fg-daemon=", "--bg-daemon="))
+        ):
+            return False
+        if base == "foot" and (a == "-s" or a.startswith("--server=")):
+            return False
+    if check_exists:
+        if not executable_ok(argv[0], cwd):
+            return False
+        if os.path.basename(argv[0]) == "env" and not executable_ok(prog, env_cwd or cwd):
+            return False
+    return True
+
+
+def desktop_dirs():
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+    data_dirs = (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    raw = [
+        os.path.join(data_home, "applications"),
+        *[os.path.join(d, "applications") for d in data_dirs if d],
+        os.path.join(HOME, ".local", "share", "flatpak", "exports", "share", "applications"),
+        "/var/lib/flatpak/exports/share/applications",
+    ]
+    seen, out = set(), []
+    for d in raw:
+        nd = os.path.normpath(d)
+        if nd not in seen and os.path.isdir(nd):
+            seen.add(nd)
+            out.append(nd)
+    return out
+
+
+FIELD_CODE_FLAGS = {"-caption", "--caption", "-qwindowtitle", "--title", "-icon", "-miniicon", "--icon"}
+
+
+def parse_desktop_exec(exec_str):
+    """Parse a .desktop Exec= value into argv with XDG field codes stripped."""
+    try:
+        tokens = shlex.split(exec_str)
+    except ValueError:
+        return []
+    out = []
+    for tok in tokens:
+        if re.fullmatch(r"%[fFuUdDnNickvm]", tok):
+            if tok in ("%c", "%i", "%k") and out and out[-1] in FIELD_CODE_FLAGS:
+                out.pop()
+            continue
+        if re.search(r"=%[fFuUdDnNickvm]$", tok):
+            continue
+        cleaned = FIELD_CODE_RE.sub(
+            lambda m: "%" if m.group(1) == "%" else ("" if m.group(1) in "fFuUdDnNickvm" else m.group(0)),
+            tok,
+        )
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def load_desktop_entries():
+    """Scan XDG application directories (higher-priority dirs shadow lower ones)."""
+    entries, seen_ids = [], set()
+    for base in desktop_dirs():
+        for root, _, files in os.walk(base):
+            for fname in sorted(files):
+                if not fname.endswith(".desktop"):
+                    continue
+                full = os.path.join(root, fname)
+                rel = os.path.relpath(full, base).replace(os.sep, "-")
+                if rel in seen_ids:
+                    continue
+                seen_ids.add(rel)
+                try:
+                    with open(full, encoding="utf-8", errors="replace") as f:
+                        text = f.read()
+                except OSError:
+                    continue
+                in_entry, fields = False, {}
+                for line in text.splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if s.startswith("[") and s.endswith("]"):
+                        if in_entry:
+                            break
+                        in_entry = (s == "[Desktop Entry]")
+                        continue
+                    if in_entry and "=" in s:
+                        k, v = s.split("=", 1)
+                        fields.setdefault(k.strip(), v.strip())
+                if not fields or fields.get("Hidden", "").lower() == "true":
+                    continue
+                if fields.get("Type") and fields["Type"] != "Application":
+                    continue
+                if not fields.get("Exec"):
+                    continue
+                try_exec = fields.get("TryExec", "")
+                if try_exec and not executable_ok(try_exec):
+                    continue
+                argv = parse_desktop_exec(fields["Exec"])
+                path = fields.get("Path", "")
+                if not argv or not valid_argv(argv, cwd=path or None):
+                    continue
+                terminal = fields.get("Terminal", "").lower() == "true"
+                if terminal:
+                    if not executable_ok("xdg-terminal-exec"):
+                        continue
+                    argv = ["xdg-terminal-exec", *argv]
+                entries.append({
+                    "id": rel[:-8],
+                    "wm_class": fields.get("StartupWMClass", ""),
+                    "argv": argv,
+                    "path": path,
+                    "no_display": fields.get("NoDisplay", "").lower() == "true",
+                })
+    return entries
+
+
+def find_desktop(entries, cls, initial_cls=""):
+    """Match a window class against loaded .desktop entries in order of trust."""
+    if not entries or not cls:
+        return None
+    names = [cls] + ([initial_cls] if initial_cls and initial_cls != cls else [])
+    ordered = sorted(entries, key=lambda e: e["no_display"])
+    for name in names:
+        low = name.lower()
+        for e in ordered:
+            if e["wm_class"] and e["wm_class"] == name:
+                return e
+        for e in ordered:
+            if e["wm_class"] and e["wm_class"].lower() == low:
+                return e
+        for e in ordered:
+            if e["id"] == name:
+                return e
+        for e in ordered:
+            if e["id"].lower() == low:
+                return e
+    low = cls.lower()
+    for e in ordered:
+        tail = e["id"].rsplit(".", 1)[-1].lower()
+        prog, _, _ = _unwrap_env(e["argv"])
+        if tail == low and os.path.basename(prog).lower() == low:
+            return e
+    return None
+
+
+def _unescape_systemd(s):
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+
+def _detect_pwa_browser(prefix, exe, argv):
+    hint = " ".join([exe or "", *(argv[:1] if argv else [])]).lower()
+    if "brave" in hint:
+        return "brave"
+    if "chromium" in hint:
+        return "chromium"
+    if "google-chrome" in hint or "/google/chrome" in hint:
+        return "chrome"
+    if "edge" in hint or "msedge" in hint:
+        return "edge"
+    if "vivaldi" in hint:
+        return "vivaldi"
+    by_prefix = {"brave": "brave", "chromium": "chromium", "msedge": "edge", "vivaldi": "vivaldi"}
+    if prefix in by_prefix:
+        return by_prefix[prefix]
+    for cand in ("chromium", "chrome", "brave", "edge", "vivaldi"):
+        b = BROWSERS.get(cand)
+        if b and any(executable_ok(x) for x in b["bins"]):
+            return cand
+    return "chromium" if prefix == "chrome" else prefix
+
+
+def _extract_profile_dir(raw_prof, bname, argv):
+    if argv:
+        # Normal multi-element argv first.
+        if len(argv) > 1:
+            for i, a in enumerate(argv):
+                if a.startswith("--profile-directory="):
+                    val = a.split("=", 1)[1].strip().strip("\"'")
+                    if val:
+                        return val
+                if a == "--profile-directory" and i + 1 < len(argv):
+                    val = argv[i + 1].strip().strip("\"'")
+                    if val:
+                        return val
+        # Flattened single-element argv (or fallback across joined args).
+        joined = " ".join(argv)
+        m = re.search(
+            r"""--profile-directory(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(.+?))(?=\s+--|\s+https?://|\s*$)""",
+            joined,
+        )
+        if m:
+            val = next((g for g in m.groups() if g is not None), "").strip()
+            if val:
+                return val
+    if raw_prof:
+        safe_prof = "/" not in raw_prof and ".." not in raw_prof
+        b = browser(bname)
+        if b and safe_prof:
+            if os.path.isdir(os.path.join(b["dir"], raw_prof)) or raw_prof in profile_names(b):
+                return raw_prof
+            spaced = raw_prof.replace("_", " ")
+            if os.path.isdir(os.path.join(b["dir"], spaced)) or spaced in profile_names(b):
+                return spaced
+        if re.fullmatch(r"Profile_\d+", raw_prof) or raw_prof == "Guest_Profile":
+            return raw_prof.replace("_", " ")
+        return raw_prof
+    return "Default"
+
+
+def _needs_cwd(argv, cwd):
+    if not cwd:
+        return False
+    prog, rest, env_cwd = _unwrap_env(argv)
+    if env_cwd:
+        return False
+    if "/" in prog and not os.path.isabs(prog):
+        return True
+    if os.path.basename(prog) in INTERPRETERS:
+        for a in rest:
+            if a.startswith("-") or "://" in a or os.path.isabs(a):
+                continue
+            if "/" in a or "." in a or os.path.exists(os.path.join(cwd, a)):
+                return True
+    return False
+
+
+def _entry_opens_fresh(argv):
+    prog, rest, _ = _unwrap_env(argv)
+    base = os.path.basename(prog)
+    if base in TERMINAL_BASENAMES or base == "emacsclient":
+        return True
+    return any(a in ("--new-window", "-n") for a in rest)
+
+
+def literal_class(pattern):
+    """If pattern is a simple ^literal$ regex, return the unescaped class name."""
+    if not pattern or not (pattern.startswith("^") and pattern.endswith("$")):
+        return ""
+    inner = pattern[1:-1]
+    out, i = [], 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\":
+            if i + 1 >= len(inner) or inner[i + 1].isalnum():
+                return ""
+            out.append(inner[i + 1])
+            i += 2
+        elif ch in "[]()*+?|.^${}":
+            return ""
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def resolve_app(c, desktop_entries=None, hint_argv=None):
+    """Resolve a relaunchable window entry for client c, in order of trust:
+    1. Known class patterns (Sweeflow, Chromium-family PWAs, WEBAPP_RE)
+    2. Matching .desktop file
+    3. Packaging and server hints (AppImage, Flatpak, Snap, Steam, servers)
+    4. Validated /proc/<pid>/cmdline fallback (with cwd when needed)
+    Returns (entry_dict, reopens_all) or (None, False)."""
+    cls = c.get("class") or ""
+    pid = c.get("pid") or 0
+    argv = list(hint_argv) if hint_argv is not None else proc_argv(pid)
+    exe = proc_exe(pid)
+    dentries = desktop_entries if desktop_entries is not None else []
+
+    # 1a. Sweeflow: sweeflow-<bundle id> -> sweeflow launch <bundle id>
+    sm = SWEEFLOW_RE.match(cls)
+    if sm:
+        bundle = sm.group(1)
+        sf = ""
+        if argv and os.path.basename(argv[0]) == "sweeflow" and executable_ok(argv[0]):
+            sf = argv[0]
+        elif shutil_which("sweeflow"):
+            sf = "sweeflow"
+        elif exe and os.path.basename(exe) == "sweeflow" and executable_ok(exe):
+            sf = exe
+        else:
+            local_sf = os.path.join(HOME, ".local", "bin", "sweeflow")
+            if executable_ok(local_sf):
+                sf = local_sf
+        if sf:
+            return {"app": shlex.join([sf, "launch", bundle]), "class": "^" + re.escape(cls) + "$"}, True
+        return None, False
+
+    # 1b. Chromium-family PWAs: <browser>-<appid>-<Profile> or crx_<appid>
+    pm, cm = PWA_RE.match(cls), CRX_RE.match(cls)
+    if pm or cm:
+        d = find_desktop(dentries, cls)
+        if d:
+            entry = {"app": shlex.join(d["argv"]), "class": "^" + re.escape(cls) + "$"}
+            if d["path"]:
+                entry["cwd"] = d["path"]
+            return entry, False
+        prefix = pm.group(1) if pm else ""
+        app_id = pm.group(2) if pm else cm.group(1)
+        raw_prof = pm.group(3) if pm else ""
+        bname = _detect_pwa_browser(prefix, exe, argv)
+        b = BROWSERS.get(bname)
+        bin_exe = next((x for x in (b["bins"] if b else []) if executable_ok(x)), None)
+        if not bin_exe and bname and executable_ok(bname):
+            bin_exe = bname
+        if bin_exe:
+            prof = _extract_profile_dir(raw_prof, bname, argv)
+            cmd = shlex.join([bin_exe, f"--profile-directory={prof}", f"--app-id={app_id}"])
+            return {"app": cmd, "class": "^" + re.escape(cls) + "$"}, False
+        return None, False
+
+    # 1c. Existing Chromium --app web apps (WEBAPP_RE)
+    wa = WEBAPP_RE.match(cls)
+    if wa:
+        d = find_desktop(dentries, cls)
+        if d and d["wm_class"] and d["wm_class"].lower() == cls.lower():
+            entry = {"app": shlex.join(d["argv"]), "class": "-" + re.escape(wa.group(1)) + "__"}
+            if d["path"]:
+                entry["cwd"] = d["path"]
+            return entry, False
+        dom = wa.group(1)
+        return {"app": shlex.join(["omarchy-launch-webapp", f"https://{dom}/"]), "class": "-" + re.escape(dom) + "__"}, False
+
+    # 2. Desktop file matching StartupWMClass or desktop file id
+    d = find_desktop(dentries, cls, c.get("initialClass", ""))
+    if d:
+        entry = {"app": shlex.join(d["argv"]), "class": "^" + re.escape(cls) + "$"}
+        if d["path"]:
+            entry["cwd"] = d["path"]
+        if _entry_opens_fresh(d["argv"]):
+            entry["new"] = True
+        return entry, False
+
+    # 3. Packaging & server hints (AppImage, Flatpak, Snap, Steam, servers)
+    if pid > 0:
+        env = proc_environ(pid)
+        appimage = env.get("APPIMAGE", "")
+        appdir = env.get("APPDIR", "")
+        running_from_mount = (
+            (appdir and ((exe and exe.startswith(appdir)) or (argv and argv[0].startswith(appdir))))
+            or (exe and exe.startswith("/tmp/.mount_"))
+            or (argv and argv[0].startswith("/tmp/.mount_"))
+        )
+        if appimage and running_from_mount and executable_ok(appimage):
+            return {"app": shlex.join([appimage]), "class": "^" + re.escape(cls) + "$"}, False
+
+        cg = proc_cgroup(pid)
+        fp_id = proc_flatpak_id(pid)
+        if not fp_id and cg:
+            fm = re.search(r"app-flatpak-([^\s/]+?)(?:-\d+|@[^\s/]+)?\.(?:scope|service)", cg)
+            if fm:
+                fp_id = _unescape_systemd(fm.group(1))
+        if fp_id and executable_ok("flatpak"):
+            return {"app": shlex.join(["flatpak", "run", fp_id]), "class": "^" + re.escape(cls) + "$"}, False
+
+        snap_target = ""
+        if cg:
+            sm2 = re.search(
+                r"snap\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+?)(?:-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\.[0-9a-f-]{36})?\.(?:scope|service)",
+                cg,
+                re.IGNORECASE,
+            )
+            if sm2:
+                pkg, app = sm2.groups()
+                snap_target = pkg if app == pkg else f"{pkg}.{app}"
+        if not snap_target:
+            snap_target = env.get("SNAP_INSTANCE_NAME") or env.get("SNAP_NAME") or ""
+        if not snap_target and argv and argv[0].startswith("/snap/"):
+            parts = argv[0].split("/")
+            if len(parts) >= 3 and parts[2]:
+                snap_target = parts[2]
+        if snap_target and executable_ok("snap"):
+            return {"app": shlex.join(["snap", "run", snap_target]), "class": "^" + re.escape(cls) + "$"}, False
+
+        steam_id = env.get("SteamAppId") or env.get("STEAM_COMPAT_APP_ID") or ""
+        if steam_id.isdigit() and int(steam_id) > 0 and executable_ok("steam"):
+            return {"app": shlex.join(["steam", f"steam://rungameid/{steam_id}"]), "class": "^" + re.escape(cls) + "$"}, True
+
+    # Single-instance server-to-client hints (also used by repair_app when pid == 0).
+    if argv:
+        base = os.path.basename(argv[0])
+        if base == "foot" and any(a in ("--server", "-s") or a.startswith("--server=") for a in argv[1:]):
+            cli = "footclient" if executable_ok("footclient") else ("foot" if executable_ok("foot") else "")
+            if cli:
+                return {"app": cli, "class": "^" + re.escape(cls) + "$", "new": True}, False
+        if base == "emacs" and any(
+            a in ("--daemon", "--fg-daemon", "--bg-daemon")
+            or a.startswith(("--daemon=", "--fg-daemon=", "--bg-daemon="))
+            for a in argv[1:]
+        ):
+            if executable_ok("emacsclient"):
+                return {"app": "emacsclient -c", "class": "^" + re.escape(cls) + "$", "new": True}, False
+        if base == "wezterm-mux-server" and executable_ok("wezterm"):
+            return {"app": "wezterm", "class": "^" + re.escape(cls) + "$", "new": True}, False
+
+    # 4. Validated cmdline fallback
+    cwd = proc_cwd(pid) if pid > 0 else ""
+    if argv and valid_argv(argv, cwd=cwd or None):
+        entry = {"app": shlex.join(argv), "class": "^" + re.escape(cls) + "$", "new": True}
+        if _needs_cwd(argv, cwd):
+            entry["cwd"] = cwd
+        return entry, False
+
+    return None, False
+
+
+def _entry_reopens_all(cls, app_cmd):
+    if SWEEFLOW_RE.match(cls or ""):
+        return True
+    try:
+        argv = shlex.split(app_cmd or "")
+    except ValueError:
+        return False
+    prog, rest, _ = _unwrap_env(argv)
+    if os.path.basename(prog) == "steam" and any(a.startswith("steam://") for a in rest):
+        return True
+    return False
+
+
+def _known_app_multi_window(cls, app):
+    """True when a known_apps entry should keep one entry per open window rather
+    than collapsing multiple windows of the same class."""
+    if app.get("new") is True:
+        return True
+    if app.get("new") is False or _entry_reopens_all(cls, app.get("app", "")):
+        return False
+    if PWA_RE.match(cls or "") or CRX_RE.match(cls or "") or WEBAPP_RE.match(cls or ""):
+        return True
+    try:
+        argv = shlex.split(app.get("app", ""))
+    except ValueError:
+        return False
+    return _entry_opens_fresh(argv)
+
+
+def repair_app(w, desktop_entries=None):
+    """If a saved app entry has an obviously broken command (e.g. bare sweeflow
+    or a single-element rewritten Chromium cmdline), try to repair it from its class."""
+    app_str = w.get("app") or ""
+    try:
+        argv = shlex.split(app_str)
+    except ValueError:
+        argv = [app_str] if app_str else []
+    if valid_argv(argv, cwd=w.get("cwd"), check_exists=False):
+        return w
+    cls = literal_class(w.get("class") or "")
+    if not cls:
+        return w
+    dentries = desktop_entries if desktop_entries is not None else load_desktop_entries()
+    repaired, _ = resolve_app({"class": cls, "pid": 0, "title": ""}, dentries, hint_argv=argv)
+    if repaired and repaired.get("app"):
+        out = {**w, "app": repaired["app"]}
+        if repaired.get("cwd") and "cwd" not in out:
+            out["cwd"] = repaired["cwd"]
+        return out
+    return w
+
+
+def _known_app_valid(w):
+    app_str = w.get("app") or ""
+    try:
+        argv = shlex.split(app_str)
+    except ValueError:
+        return False
+    return valid_argv(argv, cwd=w.get("cwd"), check_exists=False)
+
+
+AUTH_REDIRECT_PARAMS = {
+    "redirect_uri", "redirect", "return_to", "returnurl", "return_url", "returnto",
+    "next", "continue", "goto", "callback", "relaystate", "service", "dest", "destination",
+}
+NON_AUTH_PATH_RE = re.compile(
+    r"/(?:blob|tree|commit|commits|pull|pulls|issues|wiki|docs|documentation|"
+    r"guide|guides|reference|api-docs|blog|articles|admin)(?:/|$)",
+    re.IGNORECASE,
+)
+AUTH_PATH_RE = re.compile(
+    r"(?:^/(?:login|signin|sign[-_]in|sso|saml|authorize|adfs|servicelogin|"
+    r"if/flow/|realms/|users/sign_in|session/new|accounts/login|"
+    r"oauth2?/(?:authorize|login|v\d+/auth)|auth/(?:login|signin|realms|oauth|oidc|saml|sso|callback))|"
+    r"/(?:login|signin|sign[-_]in|authorize|servicelogin|users/sign_in|session/new|accounts/login)(?:/|$))",
+    re.IGNORECASE,
+)
+AUTH_HOST_PREFIXES = ("auth.", "login.", "sso.", "id.", "idp.", "accounts.", "signin.", "oauth.")
+
+
+def _same_parent_domain(h1, h2):
+    p1 = [x for x in (h1 or "").split(".") if x]
+    p2 = [x for x in (h2 or "").split(".") if x]
+    return len(p1) >= 2 and len(p2) >= 2 and p1[-2:] == p2[-2:]
+
+
+def _auth_redirect_targets(url):
+    """If url looks like an SSO/login redirect page, return
+    (is_auth, target_hosts, host, strong_redirect)."""
+    try:
+        p = urllib.parse.urlparse(url)
+    except ValueError:
+        return False, set(), "", False
+    if p.scheme not in ("http", "https"):
+        return False, set(), "", False
+    host = (p.hostname or "").lower()
+    qs = urllib.parse.parse_qs(p.query, keep_blank_values=True)
+    ql = {k.lower(): v for k, v in qs.items()}
+    targets = set()
+    has_redirect_param = False
+    for k, vals in ql.items():
+        if k in AUTH_REDIRECT_PARAMS:
+            has_redirect_param = True
+            for raw in vals:
+                for val in (raw, urllib.parse.unquote(raw), urllib.parse.unquote(urllib.parse.unquote(raw))):
+                    try:
+                        tp = urllib.parse.urlparse(val)
+                        if tp.hostname:
+                            targets.add(tp.hostname.lower())
+                    except ValueError:
+                        pass
+    has_oauth = (
+        ("client_id" in ql and any(x in ql for x in ("code_challenge", "state", "response_type", "redirect_uri")))
+        or ("samlrequest" in ql)
+    )
+    if NON_AUTH_PATH_RE.search(p.path or "") and not has_oauth:
+        return False, set(), host, False
+    has_auth_path = bool(AUTH_PATH_RE.search(p.path or ""))
+    has_auth_host = any(host.startswith(pref) for pref in AUTH_HOST_PREFIXES)
+    is_auth = has_oauth or has_auth_path or has_auth_host
+    strong_redirect = has_oauth or has_redirect_param
+    return is_auth, targets, host, strong_redirect
+
+
+def _preserve_prelogin_tabs(new_groups, old_space):
+    """If a saved tab was redirected to an SSO/login page, keep the old URL.
+    Returns list of (old_url, new_url) replacements made."""
+    old_browser_wins = [w for w in windows_of(old_space) if "browser" in w and w.get("tabs")]
+    if not old_browser_wins:
+        return []
+    # Seed claimed_old per (browser, profile) across all new windows so two
+    # windows of the same profile never claim the same old URL.
+    new_urls_by_prof = {}
+    for g in new_groups:
+        for w in g["windows"]:
+            if "browser" in w and w.get("tabs"):
+                key = (str(w["browser"]).lower(), str(w.get("profile", "")).lower())
+                new_urls_by_prof.setdefault(key, set()).update(w["tabs"])
+
+    kept = []
+    used_old_wins = set()
+    claimed_by_prof = {}
+    for g in new_groups:
+        for w in g["windows"]:
+            if "browser" not in w or not w.get("tabs"):
+                continue
+            key = (str(w["browser"]).lower(), str(w.get("profile", "")).lower())
+            same_prof = [
+                (i, ow) for i, ow in enumerate(old_browser_wins)
+                if (str(ow["browser"]).lower(), str(ow.get("profile", "")).lower()) == key
+            ]
+            if not same_prof:
+                continue
+            new_set = set(w["tabs"])
+            best_idx, best_old = max(
+                same_prof,
+                key=lambda pair: (
+                    pair[0] not in used_old_wins,
+                    len(new_set & set(pair[1]["tabs"])),
+                    -abs(len(pair[1]["tabs"]) - len(w["tabs"])),
+                ),
+            )
+            used_old_wins.add(best_idx)
+            old_tabs = list(best_old["tabs"])
+            all_old_tabs = list(old_tabs)
+            for _, ow in same_prof:
+                if ow is not best_old:
+                    all_old_tabs.extend(ow["tabs"])
+            old_set = set(all_old_tabs)
+            claimed_old = claimed_by_prof.setdefault(key, set(new_urls_by_prof.get(key, set()) & old_set))
+            old_meta = {ou: _auth_redirect_targets(ou) for ou in old_set}
+            new_tabs = list(w["tabs"])
+            for ti, nu in enumerate(new_tabs):
+                if nu in old_set:
+                    continue
+                is_auth, targets, nhost, strong = _auth_redirect_targets(nu)
+                if not is_auth:
+                    continue
+                replacement = None
+                if targets:
+                    for ou in all_old_tabs:
+                        ou_auth, _, ohost, _ = old_meta[ou]
+                        if ou in claimed_old or ou_auth or not ohost:
+                            continue
+                        if any(t == ohost or t.endswith("." + ohost) or ohost.endswith("." + t) for t in targets):
+                            replacement = ou
+                            break
+                if not replacement and nhost:
+                    for ou in all_old_tabs:
+                        ou_auth, _, ohost, _ = old_meta[ou]
+                        if ou in claimed_old or ou_auth or not ohost:
+                            continue
+                        if ohost == nhost:
+                            replacement = ou
+                            break
+                if not replacement and ti < len(old_tabs):
+                    ou = old_tabs[ti]
+                    ou_auth, _, ohost, _ = old_meta[ou]
+                    if ou not in claimed_old and not ou_auth and (strong or _same_parent_domain(nhost, ohost)):
+                        replacement = ou
+                if replacement:
+                    new_tabs[ti] = replacement
+                    claimed_old.add(replacement)
+                    kept.append((replacement, nu))
+            w["tabs"] = new_tabs
+    return kept
+
+
+def _window_label(w):
+    if "browser" in w:
+        tabs = w.get("tabs") or []
+        return f"{w['browser']} {w.get('profile', '')}".strip() + (f": {tabs[0]}" if tabs else "")
+    return w.get("app") or w.get("class") or "window"
+
+
+def _removed_windows(old_space, new_groups):
+    """Entries present in old_space that are no longer in new_groups."""
+    remaining = [w for g in new_groups for w in g["windows"]]
+    removed = []
+    for ow in windows_of(old_space):
+        idx = None
+        if "browser" in ow:
+            okey = (str(ow["browser"]).lower(), str(ow.get("profile", "")).lower())
+            idx = next(
+                (i for i, nw in enumerate(remaining)
+                 if "browser" in nw and (str(nw["browser"]).lower(), str(nw.get("profile", "")).lower()) == okey),
+                None,
+            )
+        elif "app" in ow:
+            ocls = ow.get("class") or ""
+            oapp = ow.get("app") or ""
+            idx = next(
+                (i for i, nw in enumerate(remaining)
+                 if "app" in nw and (
+                     (ocls and nw.get("class") == ocls)
+                     or (oapp and nw.get("app") == oapp)
+                 )),
+                None,
+            )
+        if idx is not None:
+            remaining.pop(idx)
+        else:
+            removed.append(ow)
+    return removed
 
 
 def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
@@ -946,24 +2105,27 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
         for d, n in profile_names(b).items():
             candidates += [(bname, n, sw) for sw in session_windows(b, d)]
     bmatch = match_browser_windows([c for c in cl if any(c["class"] == b["class"] for b in BROWSERS.values())], candidates)
-    known_apps = [w for s in cfg["spaces"] for w in windows_of(s) if "app" in w]
+    known_apps = [w for s in cfg["spaces"] for w in windows_of(s) if "app" in w and _known_app_valid(w)]
+    dentries = load_desktop_entries()
 
     occupied = {}
     for c in cl:
-        if c["workspace"]["id"] > 0:
+        if c["workspace"]["id"] > 0 and not is_transient(c):
             occupied.setdefault(c["workspace"]["id"], []).append(c)
 
     def capture(wins, old_names, name):
         seen, groups = set(), []
         for c in sorted(wins, key=lambda c: (c["at"][0], c["at"][1])):
-            if c["address"] in seen:
+            if c["address"] in seen or is_transient(c):
                 continue
-            members = [a for a in (c["grouped"] or [c["address"]]) if a in by_addr]
+            members = [a for a in (c["grouped"] or [c["address"]]) if a in by_addr and not is_transient(by_addr[a])]
+            if not members:
+                continue
             seen.update(members)
             groups.append(members)
-        out, skipped, used = [], [], []
+        out, skipped, collapsed = [], [], set()
         for gi, members in enumerate(groups):
-            entries, pids = [], set()
+            entries = []
             for a in members:
                 c = by_addr[a]
                 m = bmatch.get(a)
@@ -974,33 +2136,44 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
                     skipped.append(f"browser window '{c['title'][:40]}' (not in the browser's session file yet; try again in a few seconds)")
                     continue
                 app = next((w for w in known_apps if w.get("class") and re.search(w["class"], c["class"])), None)
-                wa = WEBAPP_RE.match(c["class"])
-                if app and app.get("new"):
-                    # One entry per process: each terminal is its own window.
-                    if (c["class"], c["pid"]) in pids:
-                        continue
-                    pids.add((c["class"], c["pid"]))
-                    entries.append({**app, "_note": c["title"][:60]})
-                elif app:
-                    if any(u is app for u in used):
-                        continue
-                    used.append(app)
-                    entries.append(app)
-                elif wa:
-                    dom = wa.group(1)
-                    entries.append({"app": f"omarchy-launch-webapp https://{dom}/", "class": "-" + re.escape(dom) + "__"})
+                if app:
+                    if not _known_app_multi_window(c["class"], app):
+                        key = ("known", id(app))
+                        if key in collapsed:
+                            continue
+                        collapsed.add(key)
+                        entries.append(dict(app))
+                    else:
+                        entry = {**app, "_note": c["title"][:60]}
+                        entries.append(entry)
                 else:
-                    if (c["class"], c["pid"]) in pids:
-                        continue
-                    pids.add((c["class"], c["pid"]))
-                    cmd = proc_cmdline(c["pid"])
-                    if not cmd:
+                    entry, reopens_all = resolve_app(c, dentries)
+                    if not entry:
                         skipped.append(f"{c['class']} '{c['title'][:40]}' (start command unknown)")
                         continue
-                    entries.append({"app": cmd, "class": "^" + re.escape(c["class"]) + "$", "new": True, "_note": c["title"][:60]})
+                    if reopens_all:
+                        key = ("resolved", c["class"], entry["app"])
+                        if key in collapsed:
+                            continue
+                        collapsed.add(key)
+                        entries.append(entry)
+                    else:
+                        entries.append({**entry, "_note": c["title"][:60]})
             if entries:
                 gname = old_names[gi] if gi < len(old_names) else (name if gi == 0 else f"{name} {gi + 1}")
                 out.append({"name": gname, "windows": entries})
+        # If multiple windows of the same app entry exist in this space, mark
+        # them `new = true` so `up` opens every one instead of moving the first.
+        counts = {}
+        for g in out:
+            for w in g["windows"]:
+                if "app" in w:
+                    k = (w.get("class", ""), w["app"])
+                    counts[k] = counts.get(k, 0) + 1
+        for g in out:
+            for w in g["windows"]:
+                if "app" in w and counts.get((w.get("class", ""), w["app"]), 0) > 1:
+                    w["new"] = True
         return out, skipped
 
     def owns(s, wins):
@@ -1126,9 +2299,16 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
                 print(f"  - {x}")
             continue
         if groups:
+            kept_urls = _preserve_prelogin_tabs(groups, s)
+            removed = _removed_windows(s, groups)
             s["groups"] = groups
-            print(f"{s['name']} (workspace {s['workspace']}): {len(groups)} group(s), {sum(len(g['windows']) for g in groups)} window(s)")
+            rem_note = f" ({len(removed)} removed)" if removed else ""
+            print(f"{s['name']} (workspace {s['workspace']}): {len(groups)} group(s), {sum(len(g['windows']) for g in groups)} window(s){rem_note}")
             warn_repeated(s["name"], groups)
+            for old_u, _ in kept_urls:
+                print(f"  - kept saved URL (login redirect): {old_u}")
+            for rw in removed:
+                print(f"  - removed: {_window_label(rw)}")
         for x in skipped:
             print(f"  - left out: {x}")
 
@@ -1420,7 +2600,7 @@ def unsaved(cfg, cl):
     out = {}
     for c in cl:
         wid = c["workspace"]["id"]
-        if wid > 0 and wid not in taken:
+        if wid > 0 and wid not in taken and not is_transient(c):
             out[wid] = out.get(wid, 0) + 1
     return out
 
