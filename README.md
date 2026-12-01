@@ -41,8 +41,8 @@ The bar shows the name of the space you are on. In the panel:
 | | |
 |---|---|
 | Click a space | go to it, and open it if it isn't open |
-| Drag a space by ↕ onto another | it moves there and the ones in between shift along one place, open windows and all |
-| Shift + drag | swap just the two; nothing else moves |
+| Drag a space by 󰆾 onto another (a line shows where it lands) | it moves there and the ones in between shift along one place, open windows and all |
+| Shift + drag (a box marks the other space) | swap just the two; nothing else moves |
 | Ctrl+↑/↓ | move the selected space up or down one place |
 | 󰏫 next to the name (or r) | rename: type, Enter to save, Esc to cancel |
 | *Workspace 8 · not saved* | a workspace with windows that isn't a space yet: 󰄀 saves it, 󰏫 names and saves it |

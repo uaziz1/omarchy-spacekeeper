@@ -13,7 +13,7 @@
   "footer.edit": "Edit file",
   "row.drag": "Drag to move this space there; the ones in between shift along. Hold Shift when dropping to swap just the two. Ctrl+↑/↓ moves by one.",
   "row.rename": "Rename (r)",
-  "panel.dragHint": "drag ↕ to move · Shift+drag to swap",
+  "panel.dragHint": "drag 󰆾 to move · Shift+drag to swap",
   "row.workspace": "Workspace %1",
   "row.name": "Name it and save it as a space",
   "row.namePlaceholder": "Name",

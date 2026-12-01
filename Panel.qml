@@ -236,7 +236,7 @@ Panel {
             visible: root.spaces.length > 1
             opacity: 0.5
             font.pixelSize: Style.font.caption
-            text: strings.t("panel.dragHint", "drag ↕ to move · Shift+drag to swap")
+            text: strings.t("panel.dragHint", "drag 󰆾 to move · Shift+drag to swap")
           }
         }
 
@@ -281,10 +281,26 @@ Panel {
                 }
               }
 
+              // Where a move will land: a line under this row when the dragged
+              // space comes from above, over it when it comes from below.
+              Rectangle {
+                readonly property var source: drop.containsDrag && drop.drag.source ? drop.drag.source : null
+                readonly property bool below: source !== null && source.rowIndex < row.index
+                visible: source !== null && source.rowIndex !== row.index && !source.swapOnly
+                z: 20
+                x: Style.space(4)
+                width: parent.width - Style.space(8)
+                height: Math.max(2, Style.space(3))
+                radius: height / 2
+                color: Commons.Color.accent
+                y: below ? parent.height - height / 2 + Style.space(1) : -height / 2 - Style.space(1)
+              }
+
               Item {
                 id: tile
                 property var space: row.modelData
-                property bool swapOnly: false   // Shift held when dropped
+                property bool swapOnly: false   // Shift held: swap instead of move
+                property int rowIndex: row.index
                 width: row.width
                 height: row.height
                 Drag.active: grip.drag.active
@@ -299,7 +315,9 @@ Panel {
                   color: grip.drag.active ? Commons.Color.popups.background
                     : row.here ? Style.selectedFillFor(root.fg, Commons.Color.accent)
                     : row.hot ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
-                  border.width: drop.containsDrag && !grip.drag.active ? Math.max(1, Style.space(2)) : 0
+                  // A swap target gets a box; a move shows the line instead.
+                  border.width: drop.containsDrag && !grip.drag.active && drop.drag.source && drop.drag.source.swapOnly
+                    ? Math.max(1, Style.space(2)) : 0
                   border.color: Commons.Color.accent
                 }
 
@@ -321,8 +339,8 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
                   width: Style.space(22)
                   horizontalAlignment: Text.AlignHCenter
-                  text: "↕"
-                  font.pixelSize: Style.font.title
+                  text: "󰆾"
+                  font.pixelSize: Style.font.body
                   opacity: grip.containsMouse || grip.drag.active ? 1 : 0.55
 
                   MouseArea {
@@ -333,6 +351,7 @@ Panel {
                     cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     drag.target: tile
                     drag.axis: Drag.YAxis
+                    onPositionChanged: function(mouse) { tile.swapOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0 }
                     onReleased: function(mouse) {
                       tile.swapOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0
                       tile.Drag.drop()
