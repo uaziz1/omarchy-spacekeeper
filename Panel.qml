@@ -13,8 +13,13 @@ import qs.Ui
 Panel {
   id: root
   moduleName: "io.github.uaziz1.spacekeeper"
-  ipcTarget: "spacekeeper.panel"
-  manageIpc: false  // our own handler below adds `history`
+  // There is one copy of this widget per monitor's bar, so it registers no
+  // IPC of its own (only one copy could own a name). Open it through the
+  // shell's router, which picks the copy on the focused monitor:
+  //   omarchy-shell shell toggle io.github.uaziz1.spacekeeper
+  // or through the service: omarchy-shell spacekeeper panel | history
+  ipcTarget: ""
+  manageIpc: false
 
   readonly property string engine: String(Qt.resolvedUrl("bin/spacekeeper")).replace(/^file:\/\//, "")
   readonly property string configPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/spacekeeper.toml"
@@ -80,15 +85,22 @@ Panel {
     return ""
   }
 
-  ShellIpc {
-    target: "spacekeeper.panel"
-    function open(): void { root.open() }
-    function close(): void { root.close() }
-    function show(): void { root.open() }
-    function hide(): void { root.close() }
-    function toggle(): void { root.toggle() }
-    // Open the panel on its History view.
-    function history(): void { root.open(); Qt.callLater(root.showHistory) }
+  // The service asks for the History view by writing "history" here just
+  // before it has the router open the panel; the copy that opens reads and
+  // clears it.
+  FileView {
+    id: viewRequest
+    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/spacekeeper-view"
+    printErrors: false
+    blockLoading: true
+  }
+
+  function takeViewRequest() {
+    viewRequest.reload()
+    var wanted = String(viewRequest.text() || "").trim()
+    if (wanted === "") return
+    viewRequest.setText("")
+    if (wanted === "history") Qt.callLater(root.showHistory)
   }
 
   // ------------------------------------------------------------- data
@@ -180,7 +192,10 @@ Panel {
     editing = -1
     view = "spaces"
     confirmKey = ""
-    if (opened) { refresh(); cursorActive = true; cursorPlaced = false; part = 0; cursor = Math.max(0, indexOfActive()) }
+    if (opened) {
+      refresh(); cursorActive = true; cursorPlaced = false; part = 0; cursor = Math.max(0, indexOfActive())
+      takeViewRequest()
+    }
   }
 
   // Keys go to the panel's key catcher; after a rename or a view change, or a

@@ -67,7 +67,7 @@ that version; off, only the saved setup changes.
 spacekeeper history                  # the same list in a terminal
 spacekeeper restore 3                # the third newest version
 spacekeeper restore 3 --keep-windows
-omarchy-shell spacekeeper.panel history
+omarchy-shell spacekeeper history
 ```
 
 Keyboard, everywhere in the panel:
@@ -102,7 +102,7 @@ omarchy-shell spacekeeper snapshotAll
 omarchy-shell spacekeeper rename Work "Client work"
 omarchy-shell spacekeeper move Work 1            # Work to 1, the others shift along
 omarchy-shell spacekeeper swap Work Personal     # trade just the two (a bare number works too)
-omarchy-shell spacekeeper.panel toggle       # the panel, e.g. for a key binding
+omarchy-shell spacekeeper panel              # the panel on the focused monitor, e.g. for a key binding
 ```
 
 The engine also runs on its own, with readable output and a dry run:
@@ -117,7 +117,7 @@ A key for the panel, in `~/.config/hypr/bindings.lua` (pick a free key; check wi
 `omarchy menu keybindings --print`):
 
 ```lua
-o.bind("SUPER + CTRL + P", "Spacekeeper", "omarchy-shell spacekeeper.panel toggle")
+o.bind("SUPER + CTRL + P", "Spacekeeper", "omarchy-shell spacekeeper panel")
 ```
 
 Omarchy menu entries, in `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
@@ -126,7 +126,7 @@ Omarchy menu entries, in `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
 "spacekeeper": {"icon":"󰕰","label":"Spaces"},
 "spacekeeper.open": {"icon":"󰐊","label":"Open all spaces","action":"omarchy-shell spacekeeper upAll"},
 "spacekeeper.snapshot": {"icon":"󰆓","label":"Save all spaces","action":"omarchy-shell spacekeeper snapshotAll"},
-"spacekeeper.panel": {"icon":"󰕰","label":"Show spaces","action":"omarchy-shell spacekeeper.panel open"},
+"spacekeeper.panel": {"icon":"󰕰","label":"Show spaces","action":"omarchy-shell spacekeeper panel"},
 ```
 
 ## Config

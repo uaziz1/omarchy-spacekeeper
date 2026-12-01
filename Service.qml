@@ -104,6 +104,21 @@ Item {
     }
   }
 
+  // ------------------------------------------------------------- panel
+
+  FileView {
+    id: viewRequest
+    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/spacekeeper-view"
+    printErrors: false
+  }
+
+  function summonPanel(view) {
+    viewRequest.setText(view)
+    Qt.callLater(function() {
+      Quickshell.execDetached(["omarchy-shell", "shell", "toggle", String(root.manifest && root.manifest.id || "io.github.uaziz1.spacekeeper"), ""])
+    })
+  }
+
   // ------------------------------------------------------- engine runs
 
   // Runs one engine command at a time; notify = tell the user how it went.
@@ -204,6 +219,9 @@ Item {
     function restoreKeepWindows(version: string): string { return root.run(["restore", version, "--keep-windows"]) }
     function reloadPins(): string { root.loadPins(); return "ok" }
     function lastResult(): string { return root.lastOutput }
+    // The panel, on the focused monitor (one copy per bar; the shell's router picks).
+    function panel(): void { root.summonPanel("") }
+    function history(): void { root.summonPanel("history") }
     function pinCount(): int { return root.pins.length }
   }
 }

@@ -106,7 +106,7 @@ pin = ["slack"]              # window classes (regex) that always open here
 
 ## IPC and CLI
 
-`omarchy-shell spacekeeper up <name> | upAll | reset <name> | snapshot <name> | snapshotAll | rename <name> <new> | swap <a> <b> | move <a> <b>`; panel: `omarchy-shell spacekeeper.panel toggle`
+`omarchy-shell spacekeeper up <name> | upAll | reset <name> | snapshot <name> | snapshotAll | rename <name> <new> | swap <a> <b> | move <a> <b>`; panel: `omarchy-shell spacekeeper panel | history` (the service has the shell's router open the copy on the focused monitor; the widget registers no IPC of its own because there is one copy per bar)
 
 The engine also runs directly:
 `~/.config/omarchy/plugins/io.github.uaziz1.spacekeeper/bin/spacekeeper …`;
@@ -133,7 +133,7 @@ Brave, Chromium, Google Chrome, Microsoft Edge, Vivaldi. Firefox later.
 - `history [--json]`: now + versions newest first, each with action, time, its spaces (name, workspace) and `changes` against now (moved / renamed / added / removed / windows; renames detected by identical contents). A save that changes nothing writes nothing; move/swap/rename saves within 60 s of the previous one (up to 8) merge into one version.
 - `restore <id|n> [--keep-windows]`: saves the current config as a version (so restores undo the same way), then writes the old one. Without `--keep-windows`, workspaces are first renumbered so each space (matched by name) sits where that version had it: checked trades, undone on failure, nothing saved.
 - Panel: lists scroll (capped to the screen height) with header and footer fixed; the cursor keeps its row in view; right-click on the bar opens History; the bar always has a tooltip.
-- Panel: History view (footer button or `omarchy-shell spacekeeper.panel history`), "Move open windows too" option (on by default), Restore per version, Esc back to Spaces.
+- Panel: History view (footer button, right-click on the bar, or `omarchy-shell spacekeeper history`), "Move open windows too" option (on by default), Restore per version, Esc back to Spaces.
 
 ## Panel wording and feedback (round 2 of the UI review)
 
