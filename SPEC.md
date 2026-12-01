@@ -160,6 +160,11 @@ Brave, Chromium, Google Chrome, Microsoft Edge, Vivaldi. Firefox later.
   never put into shell commands; the engine is called with an argument list.
 - Config `app` commands are the user's own; run without a shell
   (`shlex.split`).
+- The live config (`spacekeeper.toml`), its history metadata
+  (`spacekeeper.toml.history.json`), and every saved backup
+  (`spacekeeper.toml.bak.*`) hold tab URLs and process commands, so they are
+  created atomically with owner-only permissions (`0600`); existing files with
+  looser permissions are migrated to owner-only on load and save.
 - Never edits `~/.config/hypr/`, `shell.json` (except the bar placement the
   user does with `omarchy plugin enable`) or browser files; browser session
   files are only read.

@@ -227,7 +227,8 @@ were dropped (and History lets you bring them back).
   `workspace = 2` is the second workspace on that space's monitor.
 
 Nothing is sent anywhere. Spacekeeper reads Hyprland's window list, your
-browser's local session files and its own config.
+browser's local session files and its own config, and keeps the saved config,
+backups and history file owner-only (`0600`).
 
 Compared with *Workspace Presets*: that plugin sets window limits and tiling
 layouts per workspace and restores apps by position. Spacekeeper is about

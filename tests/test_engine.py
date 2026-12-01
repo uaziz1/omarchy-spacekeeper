@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -1581,6 +1582,127 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("exited without opening a window", out)
         self.assertLess(elapsed, 2.0)
+
+    # -------------------------------------------------------- permissions
+
+    def _mode(self, path):
+        return stat.S_IMODE(os.lstat(path).st_mode)
+
+    def test_private_permissions_on_create_under_permissive_umask(self):
+        old_umask = os.umask(0o022)
+        try:
+            self.sk.MERGE_SECONDS = -1
+            cfg = {"settings": {}, "spaces": [
+                {"name": "Work", "workspace": 1, "monitor": "", "pin": [], "groups": [
+                    {"name": "Work", "windows": [
+                        {"browser": "brave", "profile": "Work", "tabs": ["https://example.com/?token=secret"]},
+                        {"app": "myapp --api-key=secret", "class": "^myapp$"},
+                    ]}
+                ]}
+            ]}
+            self.assertEqual(self.sk.save(cfg, "Saved Work", "snapshot"), "saved")
+            self.assertEqual(self._mode(self.sk.CONFIG), 0o600)
+            self.assertEqual(self._mode(self.sk.history_path()), 0o600)
+
+            # Second save with umask 0000 creates a backup; every artifact must still be 0600.
+            os.umask(0o000)
+            cfg["spaces"][0]["name"] = "Work2"
+            self.assertEqual(self.sk.save(cfg, "Renamed", "rename"), "saved")
+            baks = self.sk.backups()
+            self.assertEqual(len(baks), 1)
+            self.assertEqual(self._mode(self.sk.CONFIG), 0o600)
+            self.assertEqual(self._mode(self.sk.history_path()), 0o600)
+            self.assertEqual(self._mode(baks[0]), 0o600)
+        finally:
+            os.umask(old_umask)
+
+    def test_copy_private_does_not_inherit_loose_mode_and_preserves_mtime(self):
+        src = os.path.join(self.tmp.name, "src.toml")
+        dst = os.path.join(self.tmp.name, "dst.toml.bak.1")
+        with open(src, "w") as f:
+            f.write("secret = 'token'\n")
+        os.chmod(src, 0o644)
+        os.utime(src, (1700000000, 1700000000))
+        old_umask = os.umask(0o000)
+        try:
+            self.sk.copy_private(src, dst)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(self._mode(dst), 0o600)
+        with open(dst) as f:
+            self.assertEqual(f.read(), "secret = 'token'\n")
+        self.assertEqual(int(os.stat(dst).st_mtime), 1700000000)
+
+    def test_existing_loose_config_history_and_backups_are_migrated(self):
+        # Simulate legacy 0644/0640/0664 artifacts from an older version.
+        self.write(self.space("Work", 1, "foot"))
+        hist = self.sk.history_path()
+        with open(hist, "w") as f:
+            json.dump({"current": {"action": "Saved", "time": "2026-01-01T00:00:00"}, "versions": {}}, f)
+        bak1 = self.sk.CONFIG + ".bak.1700000000000000001"
+        bak2 = self.sk.CONFIG + ".bak.1700000000000000002"
+        with open(bak1, "w") as f:
+            f.write(self.space("Old1", 1, "foot"))
+        with open(bak2, "w") as f:
+            f.write(self.space("Old2", 1, "foot"))
+        os.chmod(self.sk.CONFIG, 0o644)
+        os.chmod(hist, 0o640)
+        os.chmod(bak1, 0o664)
+        os.chmod(bak2, 0o755)
+
+        # Even a read-only CLI command migrates all of them to 0600.
+        self.use(FakeHyprland({1: ["foot"]}))
+        code, _, _ = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(self._mode(self.sk.CONFIG), 0o600)
+        self.assertEqual(self._mode(hist), 0o600)
+        self.assertEqual(self._mode(bak1), 0o600)
+        self.assertEqual(self._mode(bak2), 0o600)
+        self.assertEqual(self._mode(os.path.join(self.tmp.name, "spacekeeper-changed")), 0o600)
+        self.assertEqual(self._mode(os.path.join(self.tmp.name, "spacekeeper-busy")), 0o600)
+
+        # Unchanged save() also migrates if permissions were loosened again (e.g. by an editor).
+        cfg = self.sk.load()
+        self.sk.save(cfg)  # write canonical form first
+        os.chmod(self.sk.CONFIG, 0o644)
+        os.chmod(hist, 0o644)
+        os.chmod(bak1, 0o644)
+        self.assertEqual(self.sk.save(cfg), "unchanged")
+        self.assertEqual(self._mode(self.sk.CONFIG), 0o600)
+        self.assertEqual(self._mode(hist), 0o600)
+        self.assertEqual(self._mode(bak1), 0o600)
+
+    def test_runtime_files_use_private_permissions(self):
+        old_umask = os.umask(0o000)
+        old_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+        os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "testsig"
+        try:
+            self.write(self.space("Work", 1, "foot"))
+            self.use(FakeHyprland({1: ["foot"]}))
+            code, _, _ = self.run_cli("up", "--once-per-session")
+            self.assertEqual(code, 0)
+            self.assertEqual(self._mode(os.path.join(self.tmp.name, "spacekeeper-lock")), 0o600)
+            self.assertEqual(self._mode(os.path.join(self.tmp.name, "spacekeeper-opened-testsig")), 0o600)
+            self.sk.set_busy("up", ["Work"])
+            self.sk.mark_changed()
+            self.assertEqual(self._mode(os.path.join(self.tmp.name, "spacekeeper-busy")), 0o600)
+            self.assertEqual(self._mode(os.path.join(self.tmp.name, "spacekeeper-changed")), 0o600)
+        finally:
+            if old_sig is None:
+                os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+            else:
+                os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = old_sig
+            os.umask(old_umask)
+
+    def test_tighten_private_does_not_follow_symlinks(self):
+        target = os.path.join(self.tmp.name, "outside.txt")
+        with open(target, "w") as f:
+            f.write("keep mode\n")
+        os.chmod(target, 0o644)
+        link = self.sk.CONFIG + ".bak.9999999999999999999"
+        os.symlink(target, link)
+        self.sk.migrate_private_files()
+        self.assertEqual(self._mode(target), 0o644)
 
 
 if __name__ == "__main__":
