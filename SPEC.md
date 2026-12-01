@@ -83,7 +83,12 @@ pin = ["slack"]              # window classes (regex) that always open here
   will not close, wait up to 90 s for the user, then skip.
 - **snapshot [space…]**: write what is open back into the config. Groups
   from Hyprland, browser profile + tabs from the browser's own session file,
-  matched to windows by active tab title. A space whose workspace has none
+  matched to windows globally by best score (exact active title, normalized
+  active title, fuzzy active title, background tab, then URL-like loading
+  title; popups ignored and ambiguous `New Tab` windows left unmatched so
+  one workspace cannot steal another's tabs). Warns if a browser window's
+  tabs are an exact repetition (such as after a cold start with "Continue
+  where you left off"). A space whose workspace has none
   of its windows follows them to another workspace only when that workspace
   holds at least half of the windows that identify the space: browser
   windows of the same browser and profile with at least half the saved tabs,

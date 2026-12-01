@@ -184,7 +184,12 @@ week, say). Change those to home pages if you prefer.
   `--new-window <tabs>`, so your existing profiles keep their logins.
   Chromium-based browsers only for now (Brave, Chromium, Chrome, Edge,
   Vivaldi). Saving reads the tabs from the browser's own session file
-  (read only) and matches windows by their titles.
+  (read only) and matches windows by their titles. If a browser's *On
+  startup* setting is *Continue where you left off* (Brave's default), a
+  cold start after a clean close can restore the previous tabs alongside
+  Spacekeeper's, doubling them — set *On startup* to *Open the New Tab
+  page* to avoid that. Spacekeeper warns when saving a window with
+  repeated tabs.
 - **Reset** never kills the browser: one browser process serves all your
   profiles and workspaces. It closes the space's windows and, if the
   browser asks "close all tabs?", confirms with Enter (with `wtype`) or

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import tomllib
@@ -261,6 +262,164 @@ class EngineTest(unittest.TestCase):
         code, _, _ = self.run_cli("snapshot")
         self.assertEqual(code, 0)
         self.assertEqual({s["name"]: s["workspace"] for s in self.config()["space"]}, {"A": 2, "B": 1})
+
+    def test_browser_match_does_not_steal_when_title_drifts_or_new_tab(self):
+        bdir = os.path.join(self.tmp.name, "brave")
+        os.makedirs(bdir)
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": bdir, "class": "brave-browser", "webapp": "brave"}}
+        self.sk.profiles = lambda b: {"default": "Default", "personal": "Default"}
+        self.sk.profile_names = lambda b: {"Default": "Personal"}
+        sw1 = {
+            "tabs": ["https://mail.example/", "https://news.example/"],
+            "titles": ["Inbox (283) - personal@example.com - Mail", "News"],
+            "active": "Inbox (283) - personal@example.com - Mail",
+        }
+        self.sk.session_windows = lambda b, d: [sw1]
+
+        # Step 1: save Workspace 1 with Brave
+        cl1 = [{"address": "0x1", "class": "brave-browser",
+                "title": "Inbox (283) - personal@example.com - Mail - Brave",
+                "pid": 100, "workspace": {"id": 1, "name": "1"}, "grouped": [], "at": [0, 0]}]
+        self.sk.hypr = lambda *a: json.dumps(cl1) if a[:1] == ("clients",) else "[]"
+        code, _, _ = self.run_cli("snapshot", "#1")
+        self.assertEqual(code, 0)
+
+        # Step 2: Workspace 1's unread count drifts; Workspace 2 has an unflushed Brave window
+        # listed BEFORE Workspace 1 in hyprctl clients (both New Tab and another account's Mail).
+        for ws2_title in ("New Tab - Brave", "Inbox (5) - work@example.com - Mail - Brave"):
+            cl2 = [
+                {"address": "0x2", "class": "brave-browser", "title": ws2_title,
+                 "pid": 100, "workspace": {"id": 2, "name": "2"}, "grouped": [], "at": [0, 0]},
+                {"address": "0x1", "class": "brave-browser",
+                 "title": "Inbox (291) - personal@example.com - Mail - Brave",
+                 "pid": 100, "workspace": {"id": 1, "name": "1"}, "grouped": [], "at": [0, 0]},
+            ]
+            self.sk.hypr = lambda *a, cl=cl2: json.dumps(cl) if a[:1] == ("clients",) else "[]"
+            code, _, _ = self.run_cli("snapshot")
+            self.assertEqual(code, 0)
+            spaces = self.config()["space"]
+            self.assertEqual([s["workspace"] for s in spaces], [1], f"ws 2 stole ws 1's tabs for {ws2_title!r}")
+            self.assertEqual(spaces[0]["group"][0]["window"][0]["tabs"], sw1["tabs"])
+
+    def test_browser_match_url_pass_requires_url_like_title(self):
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": "", "class": "brave-browser", "webapp": "brave"}}
+        sw1 = {
+            "tabs": ["https://mail.example.com/inbox", "https://social.example.com/home"],
+            "titles": ["Inbox", "Social"],
+            "active": "Inbox",
+        }
+        cands = [("brave", "Personal", sw1)]
+        # Generic word 'Home' must not match a URL containing '/home'.
+        wins_bad = [{"address": "0x2", "class": "brave-browser", "title": "Home - Brave"}]
+        self.assertEqual(self.sk.match_browser_windows(wins_bad, cands), {})
+        # A real loading URL/hostname does match.
+        wins_ok = [{"address": "0x1", "class": "brave-browser", "title": "mail.example.com/inbox - Brave"}]
+        self.assertIn("0x1", self.sk.match_browser_windows(wins_ok, cands))
+
+    def test_browser_match_ambiguous_new_tab_does_not_steal(self):
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": "", "class": "brave-browser", "webapp": "brave"}}
+        sw1 = {"tabs": ["https://mail.example/"], "titles": ["Mail"], "active": "New Tab"}
+        sw2 = {"tabs": ["https://docs.example/"], "titles": ["Docs"], "active": "New Tab"}
+        cands = [("brave", "Personal", sw1)]
+        # Two New Tab windows competing for one New Tab candidate: ambiguous, must not guess.
+        wins = [
+            {"address": "0x2", "class": "brave-browser", "title": "New Tab - Brave"},
+            {"address": "0x1", "class": "brave-browser", "title": "New Tab - Brave"},
+        ]
+        self.assertEqual(self.sk.match_browser_windows(wins, cands), {})
+        # Two New Tab windows competing for two New Tab candidates with differing tabs: ambiguous.
+        self.assertEqual(self.sk.match_browser_windows(wins, [("brave", "Personal", sw1), ("brave", "Work", sw2)]), {})
+        # Single New Tab window with one New Tab candidate matches normally.
+        self.assertIn("0x1", self.sk.match_browser_windows([wins[1]], cands))
+        # Two windows with the same non-generic title competing for one candidate must not fall through to fuzzy.
+        gh = {"tabs": ["https://github.com/"], "titles": ["GitHub"], "active": "GitHub"}
+        gh_wins = [
+            {"address": "0x2", "class": "brave-browser", "title": "GitHub - Brave"},
+            {"address": "0x1", "class": "brave-browser", "title": "GitHub - Brave"},
+        ]
+        self.assertEqual(self.sk.match_browser_windows(gh_wins, [("brave", "Personal", gh)]), {})
+
+    def test_browser_restores_on_startup_check(self):
+        bdir = os.path.join(self.tmp.name, "brave")
+        pdir = os.path.join(bdir, "Default")
+        os.makedirs(pdir)
+        self.sk.session_windows = lambda b, d: [{"tabs": ["https://mail.example/"], "titles": ["Mail"], "active": "Mail"}]
+        b = {"dir": bdir}
+        def write_pref(obj):
+            with open(os.path.join(pdir, "Preferences"), "w") as f:
+                json.dump(obj, f)
+        # Brave default (unset restore_on_startup) + SessionEnded -> restores.
+        write_pref({"profile": {"exit_type": "SessionEnded"}})
+        self.assertTrue(self.sk.browser_restores_on_startup("brave", b, "Default"))
+        # Crashed -> does not auto-restore.
+        write_pref({"profile": {"exit_type": "Crashed"}})
+        self.assertFalse(self.sk.browser_restores_on_startup("brave", b, "Default"))
+        # Explicitly set to Open New Tab page (5) -> does not restore.
+        write_pref({"profile": {"exit_type": "SessionEnded"}, "session": {"restore_on_startup": 5}})
+        self.assertFalse(self.sk.browser_restores_on_startup("brave", b, "Default"))
+        # Chromium default (unset restore_on_startup) -> does not restore.
+        write_pref({"profile": {"exit_type": "SessionEnded"}})
+        self.assertFalse(self.sk.browser_restores_on_startup("chromium", b, "Default"))
+
+    def test_session_windows_ignores_popups_and_excludes_newtab_titles(self):
+        def cmd(cid, body):
+            return struct.pack("<HB", 1 + len(body), cid) + body
+
+        def pstr8(s):
+            b = s.encode("utf-8")
+            pad = (-len(b)) & 3
+            return struct.pack("<i", len(b)) + b + b"\x00" * pad
+
+        def pstr16(s):
+            b = s.encode("utf-16-le")
+            pad = (-len(b)) & 3
+            return struct.pack("<i", len(s)) + b + b"\x00" * pad
+
+        def nav(tid, idx, url, title):
+            inner = struct.pack("<ii", tid, idx) + pstr8(url) + pstr16(title)
+            return cmd(6, struct.pack("<i", len(inner)) + inner)
+
+        data = b"SNSS" + struct.pack("<i", 3)
+        # Normal window 1: tab 10 (real page) + tab 11 (new tab)
+        data += cmd(9, struct.pack("<ii", 1, 0))
+        data += cmd(0, struct.pack("<ii", 1, 10)) + cmd(2, struct.pack("<ii", 10, 0))
+        data += nav(10, 0, "https://mail.example/", "Mail")
+        data += cmd(0, struct.pack("<ii", 1, 11)) + cmd(2, struct.pack("<ii", 11, 1))
+        data += nav(11, 0, "chrome://newtab/", "New Tab")
+        data += cmd(8, struct.pack("<ii", 1, 0))
+        # Popup window 2 (type=1): must be ignored
+        data += cmd(9, struct.pack("<ii", 2, 1))
+        data += cmd(0, struct.pack("<ii", 2, 20)) + cmd(2, struct.pack("<ii", 20, 0))
+        data += nav(20, 0, "https://auth.example/", "Sign in")
+
+        bdir = os.path.join(self.tmp.name, "brave")
+        sdir = os.path.join(bdir, "Default", "Sessions")
+        os.makedirs(sdir)
+        with open(os.path.join(sdir, "Session_1"), "wb") as f:
+            f.write(data)
+        sws = self.sk.session_windows({"dir": bdir}, "Default")
+        self.assertEqual(len(sws), 1)
+        self.assertEqual(sws[0]["tabs"], ["https://mail.example/"])
+        self.assertEqual(sws[0]["titles"], ["Mail"])
+        self.assertEqual(sws[0]["active"], "Mail")
+
+    def test_snapshot_warns_on_repeated_tabs(self):
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": os.path.join(self.tmp.name, "none"),
+                                      "class": "brave-browser", "webapp": "brave"}}
+        doubled = ["https://mail.example/", "https://cal.example/",
+                   "https://mail.example/", "https://cal.example/"]
+        self.sk.match_browser_windows = lambda wins, cands: {
+            c["address"]: ("brave", "Personal", {"tabs": doubled, "active": "Mail"}) for c in wins}
+        self.use(FakeHyprland({1: ["brave-browser"]}))
+        code, out, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertIn("repeated tabs", out)
+        # Normal non-repeated tabs produce no warning.
+        self.sk.match_browser_windows = lambda wins, cands: {
+            c["address"]: ("brave", "Personal", {"tabs": doubled[:2], "active": "Mail"}) for c in wins}
+        code, out, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertNotIn("repeated tabs", out)
 
     # ------------------------------------------------------------- delete
 

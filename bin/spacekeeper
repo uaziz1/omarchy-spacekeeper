@@ -527,12 +527,16 @@ def session_windows(b, profile_dir):
         return []
     if not files:
         return []
-    data = open(files[-1], "rb").read()
+    try:
+        with open(files[-1], "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
     if data[:4] != b"SNSS":
         return []
     tabs, wins, o = {}, {}, 8
     tab = lambda t: tabs.setdefault(t, {"win": None, "idx": 0, "navs": {}, "sel": 0, "closed": False})
-    win = lambda w: wins.setdefault(w, {"closed": False, "app": "", "active": 0})
+    win = lambda w: wins.setdefault(w, {"closed": False, "app": "", "active": 0, "type": 0})
     while o + 2 <= len(data):
         (size,) = struct.unpack_from("<H", data, o); o += 2
         if size == 0 or o + size > len(data):
@@ -550,6 +554,8 @@ def session_windows(b, profile_dir):
                 t, i = struct.unpack_from("<ii", body); tab(t)["sel"] = i
             elif cid == 8:
                 w, i = struct.unpack_from("<ii", body); win(w)["active"] = i
+            elif cid == 9:
+                w, typ = struct.unpack_from("<ii", body); win(w)["type"] = typ
             elif cid == 15:
                 pk = _Pickle(body); w = pk.i32(); win(w)["app"] = pk.str8()
             elif cid == 16:
@@ -560,15 +566,17 @@ def session_windows(b, profile_dir):
             pass
     out = []
     for wid, w in wins.items():
-        if w["closed"] or w["app"]:
+        if w["closed"] or w["app"] or w["type"] != 0:
             continue
         ts = sorted((t for t in tabs.values() if t["win"] == wid and not t["closed"] and t["navs"]), key=lambda t: t["idx"])
         if not ts:
             continue
         items = [t["navs"].get(t["sel"], list(t["navs"].values())[-1]) for t in ts]
         active = items[min(max(w["active"], 0), len(items) - 1)][1]
-        out.append({"tabs": [u for u, _ in items if not re.match(r"^(chrome|brave|edge|vivaldi)://newtab", u)],
-                    "titles": [t for _, t in items], "active": active})
+        real = [(u, t) for u, t in items if not re.match(r"^(chrome|brave|edge|vivaldi)://newtab", u)]
+        out.append({"tabs": [u for u, _ in real],
+                    "titles": [t for _, t in real] if real else [t for _, t in items],
+                    "active": active})
     return out
 
 
@@ -580,31 +588,161 @@ def strip_suffix(title):
     return re.sub(r"\s+-\s+(Brave|Chromium|Google Chrome|Microsoft​? Edge|Vivaldi)$", "", title or "")
 
 
+def _generic_title(title):
+    n = _norm(title)
+    return not n or n == "new tab"
+
+
+def _emails(title):
+    return set(re.findall(r"[\w.+-]+@[\w.-]+\.\w+", (title or "").lower()))
+
+
+def _title_ratio(a, b):
+    ea, eb = _emails(a), _emails(b)
+    if ea and eb and ea.isdisjoint(eb):
+        return 0.0
+    return difflib.SequenceMatcher(None, _norm(a), _norm(b)).ratio()
+
+
+def _url_match(want, tabs):
+    """A page still loading shows its address or hostname as the window title."""
+    w = (want or "").strip()
+    if len(w) < 4 or " " in w or not re.search(r"[a-z0-9-]+\.[a-z]{2,}|://", w.lower()):
+        return False
+    w_clean = re.sub(r"^https?://", "", w.lower()).rstrip("/")
+    if len(w_clean) < 4:
+        return False
+    for u in tabs:
+        u_clean = re.sub(r"^https?://", "", str(u).lower())
+        if w_clean in u_clean:
+            return True
+    return False
+
+
+def repeated_tabs(tabs):
+    """If tabs is an exact repetition of a shorter non-empty sequence (e.g.
+    [A, B, A, B] from a cold browser start restoring the last session alongside
+    CLI URLs), return the single copy; else None."""
+    n = len(tabs)
+    if n < 2:
+        return None
+    for k in range(2, n + 1):
+        if n % k == 0:
+            unit = n // k
+            if tabs == tabs[:unit] * k:
+                return tabs[:unit]
+    return None
+
+
 def match_browser_windows(hypr_wins, candidates):
     """hypr_wins: Hyprland clients; candidates: [(browser, profile name, session window)].
-    Passes: active tab title exact, then fuzzy title, then a title that is part
-    of a tab's URL (pages still loading show their address as the title)."""
+    Global best-score matching in tiers so a weak match on one window cannot steal
+    a stronger match from another:
+      1. exact active tab title (generic 'New Tab' skipped when ambiguous)
+      2. normalized exact active tab title (e.g. unread count changed)
+      3. fuzzy active tab title (>= 0.75)
+      4. background tab title (fuzzy >= 0.85, excluding 'New Tab')
+      5. loading-page URL title (must look like a URL/hostname)"""
     used, out = set(), {}
-    for mode in ("exact", "fuzzy", "url"):
-        for c in hypr_wins:
-            if c["address"] in out:
+    ambiguous_wins, ambiguous_cands = set(), set()
+
+    def assign(pairs):
+        pairs.sort(key=lambda x: x[0], reverse=True)
+        for _, addr, idx in pairs:
+            if addr not in out and idx not in used:
+                used.add(idx)
+                out[addr] = candidates[idx]
+
+    # Tier 1: exact active tab title
+    exact_pairs = []
+    for c in hypr_wins:
+        want = strip_suffix(c["title"])
+        if not want:
+            continue
+        if _generic_title(want):
+            nwant = _norm(want)
+            same_w = [w for w in hypr_wins if w["class"] == c["class"] and _norm(strip_suffix(w["title"])) == nwant]
+            same_c = [(i, sw) for i, (bname, _, sw) in enumerate(candidates)
+                      if BROWSERS[bname]["class"] == c["class"] and _norm(sw["active"]) == nwant]
+            if len(same_w) > len(same_c) or (len(same_w) > 1 and len({tuple(sw["tabs"]) for _, sw in same_c}) > 1):
+                ambiguous_wins.update(w["address"] for w in same_w)
+                ambiguous_cands.update(i for i, _ in same_c)
                 continue
-            want = strip_suffix(c["title"])
-            best, score = None, 0.0
-            for i, (bname, prof, sw) in enumerate(candidates):
-                if i in used or BROWSERS[bname]["class"] != c["class"]:
-                    continue
-                if mode == "exact":
-                    s = 1.0 if sw["active"] == want else 0.0
-                elif mode == "fuzzy":
-                    s = max((difflib.SequenceMatcher(None, _norm(t), _norm(want)).ratio() for t in sw["titles"]), default=0)
-                else:
-                    s = 1.0 if len(want) >= 4 and any(want.lower() in u.lower() for u in sw["tabs"]) else 0.0
-                if s > score:
-                    best, score = i, s
-            if best is not None and score >= (0.6 if mode == "fuzzy" else 1.0):
-                used.add(best)
-                out[c["address"]] = candidates[best]
+        else:
+            same_w = [w for w in hypr_wins if w["class"] == c["class"] and strip_suffix(w["title"]) == want]
+            same_c = [(i, sw) for i, (bname, _, sw) in enumerate(candidates)
+                      if BROWSERS[bname]["class"] == c["class"] and sw["active"] == want]
+            if len(same_w) > len(same_c) and same_c:
+                ambiguous_wins.update(w["address"] for w in same_w)
+                ambiguous_cands.update(i for i, _ in same_c)
+                continue
+        for i, (bname, _, sw) in enumerate(candidates):
+            if BROWSERS[bname]["class"] == c["class"] and sw["active"] == want:
+                exact_pairs.append((1.0, c["address"], i))
+    assign(exact_pairs)
+
+    # Tier 2: normalized exact active tab title (handles unread count drift)
+    norm_pairs = []
+    rem_t2 = [c for c in hypr_wins if c["address"] not in out and c["address"] not in ambiguous_wins]
+    for c in rem_t2:
+        want = strip_suffix(c["title"])
+        nwant = _norm(want)
+        if _generic_title(want) or len(nwant) < 2:
+            continue
+        same_w = [w for w in rem_t2 if w["class"] == c["class"] and _norm(strip_suffix(w["title"])) == nwant]
+        same_c = [(i, sw) for i, (bname, _, sw) in enumerate(candidates)
+                  if i not in used and i not in ambiguous_cands and BROWSERS[bname]["class"] == c["class"] and _norm(sw["active"]) == nwant]
+        if len(same_w) > len(same_c) and same_c:
+            ambiguous_wins.update(w["address"] for w in same_w)
+            ambiguous_cands.update(i for i, _ in same_c)
+            continue
+        for i, _ in same_c:
+            norm_pairs.append((1.0, c["address"], i))
+    assign(norm_pairs)
+
+    # Tier 3: fuzzy active tab title (global best score)
+    fuzzy_active = []
+    for c in hypr_wins:
+        if c["address"] in out or c["address"] in ambiguous_wins:
+            continue
+        want = strip_suffix(c["title"])
+        if _generic_title(want) or len(_norm(want)) < 2:
+            continue
+        for i, (bname, _, sw) in enumerate(candidates):
+            if i in used or i in ambiguous_cands or BROWSERS[bname]["class"] != c["class"] or _generic_title(sw["active"]):
+                continue
+            s = _title_ratio(sw["active"], want)
+            if s >= 0.75:
+                fuzzy_active.append((s, c["address"], i))
+    assign(fuzzy_active)
+
+    # Tier 4: background tab title (user switched tabs before SNSS flushed active index)
+    bg_pairs = []
+    for c in hypr_wins:
+        if c["address"] in out or c["address"] in ambiguous_wins:
+            continue
+        want = strip_suffix(c["title"])
+        if _generic_title(want) or len(_norm(want)) < 2:
+            continue
+        for i, (bname, _, sw) in enumerate(candidates):
+            if i in used or i in ambiguous_cands or BROWSERS[bname]["class"] != c["class"]:
+                continue
+            s = max((_title_ratio(t, want) for t in sw.get("titles", []) if not _generic_title(t)), default=0.0)
+            if s >= 0.85:
+                bg_pairs.append((s, c["address"], i))
+    assign(bg_pairs)
+
+    # Tier 5: loading-page URL title
+    url_pairs = []
+    for c in hypr_wins:
+        if c["address"] in out or c["address"] in ambiguous_wins:
+            continue
+        want = strip_suffix(c["title"])
+        for i, (bname, _, sw) in enumerate(candidates):
+            if i not in used and i not in ambiguous_cands and BROWSERS[bname]["class"] == c["class"] and _url_match(want, sw.get("tabs", [])):
+                url_pairs.append((1.0, c["address"], i))
+    assign(url_pairs)
+
     return out
 
 
@@ -645,6 +783,22 @@ def space_windows(space, wid, cl=None):
             if c["workspace"]["id"] == wid and any(re.search(p, c["class"]) for p in pats)]
 
 
+def browser_restores_on_startup(bname, b, profile_dir):
+    """True when a cold start of this profile will likely auto-restore its last
+    session alongside --new-window URLs (e.g. Brave's default 'Continue where
+    you left off' after a clean exit). Read-only."""
+    try:
+        with open(os.path.join(b["dir"], profile_dir, "Preferences")) as f:
+            pref = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if pref.get("profile", {}).get("exit_type") not in ("Normal", "SessionEnded"):
+        return False
+    mode = pref.get("session", {}).get("restore_on_startup")
+    restores = (mode == 1) or (mode is None and bname == "brave")
+    return restores and bool(session_windows(b, profile_dir))
+
+
 def open_window(w, wid):
     if "browser" in w:
         b = browser(w["browser"])
@@ -661,6 +815,8 @@ def open_window(w, wid):
             return None
         tabs = [str(t) for t in w.get("tabs", [])]
         before = {c["address"] for c in clients()}
+        if tabs and browser_restores_on_startup(str(w["browser"]).lower(), b, prof):
+            print(f"  ! {w['browser']} {w.get('profile')}: 'Continue where you left off' may restore previous tabs alongside these; set 'On startup' to 'Open the New Tab page' to avoid duplicates")
         launch([exe, f"--profile-directory={prof}", "--new-window", *tabs])
         addr = wait_new(before, "^" + re.escape(b["class"]) + "$")
         label = f"{w['browser']} {w.get('profile')}: {tabs[0] if tabs else 'new window'}"
@@ -945,6 +1101,18 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
             s["workspace"], s["monitor"] = slot, mon
             claimed[s["name"]] = best
 
+    def warn_repeated(space_name, groups):
+        for g in groups:
+            for w in g["windows"]:
+                if "browser" not in w:
+                    continue
+                base = repeated_tabs(w.get("tabs", []))
+                if base:
+                    copies = len(w["tabs"]) // len(base)
+                    print(f"Warning: {space_name} ({w['browser']} {w.get('profile')}) has repeated tabs "
+                          f"({len(base)} tab(s) repeated {copies}x) — close duplicates or set "
+                          f"'On startup' to 'Open the New Tab page'")
+
     for s in spaces:
         wid = claimed.get(s["name"])
         if wid is None:
@@ -960,6 +1128,7 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
         if groups:
             s["groups"] = groups
             print(f"{s['name']} (workspace {s['workspace']}): {len(groups)} group(s), {sum(len(g['windows']) for g in groups)} window(s)")
+            warn_repeated(s["name"], groups)
         for x in skipped:
             print(f"  - left out: {x}")
 
@@ -978,6 +1147,7 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
                 cfg["spaces"].append(new_space)
                 created.append(new_space)
                 print(f"{name}: new, {len(groups)} group(s)")
+                warn_repeated(name, groups)
             for x in skipped:
                 print(f"  - left out: {x}")
     cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"], rows), s["workspace"]))
