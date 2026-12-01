@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.uaziz1.spacekeeper",
   "name": "Spacekeeper",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "author": "Umair Aziz",
   "description": "Named workspaces that remember their windows: browser profiles with exact tabs, Super+G groups and apps. Open them all after a reboot, and pinned apps always land on their own workspace.",
   "kinds": [
