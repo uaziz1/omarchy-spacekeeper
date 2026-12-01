@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""Spacekeeper: named Hyprland workspaces that remember their windows.
+
+  spacekeeper up [space...]         open each space that isn't open yet
+  spacekeeper reset <space...>      close a space's windows and open it again
+  spacekeeper snapshot [space...]   save what is open into the config
+  spacekeeper snapshot --print      show what would be saved
+  spacekeeper list                  spaces and how many windows they have open
+  spacekeeper status --json         state for the bar widget and panel
+  spacekeeper pins --json           pin rules for the service
+
+A space is named by its name (any case) or its workspace number.
+Config: ~/.config/omarchy/spacekeeper.toml
+"""
+import difflib, glob, json, os, re, shlex, struct, subprocess, sys, time, tomllib
+
+HOME = os.path.expanduser("~")
+CONFIG = os.environ.get("SPACEKEEPER_CONFIG") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "omarchy", "spacekeeper.toml")
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "omarchy", "monitor-workspaces")
+WAIT = 20          # seconds to wait for a window to appear
+KEEP_BACKUPS = 10
+
+# Chromium-family browsers share profiles, command line and session format.
+# class: the window class of a normal window; webapp: prefix of its --app windows.
+BROWSERS = {
+    "brave":    {"bins": ["brave", "brave-browser"], "dir": "~/.config/BraveSoftware/Brave-Browser", "class": "brave-browser", "webapp": "brave"},
+    "chromium": {"bins": ["chromium"], "dir": "~/.config/chromium", "class": "chromium", "webapp": "chrome"},
+    "chrome":   {"bins": ["google-chrome-stable", "google-chrome"], "dir": "~/.config/google-chrome", "class": "google-chrome", "webapp": "chrome"},
+    "edge":     {"bins": ["microsoft-edge-stable", "microsoft-edge"], "dir": "~/.config/microsoft-edge", "class": "microsoft-edge", "webapp": "msedge"},
+    "vivaldi":  {"bins": ["vivaldi-stable", "vivaldi"], "dir": "~/.config/vivaldi", "class": "vivaldi-stable", "webapp": "vivaldi"},
+}
+WEBAPP_RE = re.compile(r"^(?:brave|chrome|chromium|msedge|vivaldi)-(.+?)__")
+
+
+def die(msg, code=1):
+    print(f"spacekeeper: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ------------------------------------------------------------------ config
+
+def load():
+    try:
+        with open(CONFIG, "rb") as f:
+            raw = tomllib.load(f)
+    except FileNotFoundError:
+        return {"settings": {}, "spaces": []}
+    except tomllib.TOMLDecodeError as e:
+        die(f"{CONFIG} has a formatting error: {e}")
+    spaces = []
+    for i, s in enumerate(raw.get("space", [])):
+        if "name" not in s or "workspace" not in s:
+            die(f"space #{i + 1} in {CONFIG} needs a name and a workspace")
+        groups = []
+        for g in s.get("group", []):
+            groups.append({"name": str(g.get("name", s["name"])), "windows": list(g.get("window", []))})
+        spaces.append({"name": str(s["name"]), "workspace": int(s["workspace"]), "monitor": str(s.get("monitor", "")),
+                       "pin": [str(p) for p in s.get("pin", [])], "groups": groups})
+    return {"settings": dict(raw.get("settings", {})), "spaces": spaces}
+
+
+def tq(s):
+    """A TOML string: literal quotes when possible (regexes stay readable)."""
+    s = str(s)
+    if "'" not in s and not any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return f"'{s}'"
+    return json.dumps(s, ensure_ascii=False)
+
+
+def tv(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(tv(x) for x in v) + "]"
+    return tq(v)
+
+
+def dump(cfg):
+    out = ["# Spacekeeper: written by Snapshot; safe to edit by hand.",
+           "# Each [[space]] is a workspace; each [[space.group]] is one Super+G group,",
+           "# and its windows become the group's tabs, in order.",
+           "#   browser + profile + tabs  a browser window",
+           "#   app + class               an app (class is a regex for its window)",
+           "#   new = true                always start a fresh one (terminals)",
+           "#   pin                       window classes that always open on this space",
+           "", "[settings]"]
+    st = {"open_at_login": False, "follow_pinned": True, **cfg.get("settings", {})}
+    for k, v in st.items():
+        out.append(f"{k} = {tv(v)}")
+    for s in cfg["spaces"]:
+        out += ["", "[[space]]", f"name = {tq(s['name'])}", f"workspace = {int(s['workspace'])}"]
+        if s.get("monitor"):
+            out.append(f"monitor = {tq(s['monitor'])}")
+        if s.get("pin"):
+            out.append(f"pin = {tv(s['pin'])}")
+        for g in s["groups"]:
+            out += ["", "  [[space.group]]", f"  name = {tq(g['name'])}"]
+            for w in g["windows"]:
+                note = w.get("_note")
+                out += ["", "    [[space.group.window]]" + (f"  # {note[:70]}" if note else "")]
+                for k, v in w.items():
+                    if k.startswith("_"):
+                        continue
+                    if k == "tabs":
+                        out.append("    tabs = [")
+                        out += [f"      {tq(t)}," for t in v]
+                        out.append("    ]")
+                    else:
+                        out.append(f"    {k} = {tv(v)}")
+    text = "\n".join(out) + "\n"
+    tomllib.loads(text)  # never write a file that won't load
+    return text
+
+
+def save(cfg):
+    text = dump(cfg)
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    backup = None
+    if os.path.exists(CONFIG):
+        backup = f"{CONFIG}.bak.{int(time.time())}"
+        os.replace(CONFIG, backup)
+        for old in sorted(glob.glob(CONFIG + ".bak.*"))[:-KEEP_BACKUPS]:
+            os.remove(old)
+    tmp = CONFIG + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, CONFIG)
+    return backup
+
+
+# ---------------------------------------------------------------- hyprland
+
+def hypr(*args):
+    return subprocess.run(["hyprctl", *args], capture_output=True, text=True).stdout
+
+
+def dispatch(expr):
+    out = hypr("dispatch", expr).strip()
+    if out and out != "ok":
+        print(f"  ! hyprctl: {out}", file=sys.stderr)
+
+
+def clients():
+    try:
+        return json.loads(hypr("clients", "-j") or "[]")
+    except json.JSONDecodeError:
+        return []
+
+
+def client(addr):
+    return next((c for c in clients() if c["address"] == addr), None)
+
+
+def blocks():
+    """[(block, connector, description)] from Omarchy's per-monitor numbering."""
+    rows = []
+    try:
+        for line in open(STATE):
+            f = line.rstrip("\n").split("\t")
+            if len(f) >= 3 and f[0].isdigit():
+                rows.append((int(f[0]), f[1], f[2]))
+    except OSError:
+        pass
+    return rows
+
+
+def default_block(rows=None):
+    rows = blocks() if rows is None else rows
+    connected = [r for r in rows if r[1]]
+    return min(connected)[0] if connected else 0
+
+
+def block_of(monitor, rows=None):
+    rows = blocks() if rows is None else rows
+    if monitor:
+        for b, conn, desc in rows:
+            if monitor == conn or (desc and monitor == desc) or (desc and monitor.lower() in desc.lower()):
+                return b
+    return default_block(rows)
+
+
+def ws_id(space):
+    return block_of(space.get("monitor", "")) * 10 + int(space["workspace"])
+
+
+def focus(addr):
+    dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
+    time.sleep(0.25)
+
+
+def focus_ws(wid):
+    dispatch(f'hl.dsp.focus({{ workspace = "{wid}" }})')
+    time.sleep(0.35)
+
+
+def move_to(addr, wid):
+    c = client(addr)
+    if c and c["workspace"]["id"] != wid:
+        dispatch(f'hl.dsp.window.move({{ workspace = "{wid}", follow = false, window = "address:{addr}" }})')
+        time.sleep(0.3)
+
+
+def confirm_close(addr):
+    """A window still open after a close request is showing "close all tabs?"
+    or "leave site?". Focus it, ask again, and press Enter on the dialog with
+    wtype when it is installed. Hyprland's own send_key_state does not reach
+    Chromium's dialog reliably (tested on Hyprland 0.56). Without wtype the
+    user clicks the dialog."""
+    if not shutil_which("wtype"):
+        return False
+    focus(addr)
+    dispatch(f'hl.dsp.window.close({{ window = "address:{addr}" }})')
+    time.sleep(1.2)
+    active = hypr("activewindow", "-j")
+    if f'"{addr}"' in active:
+        subprocess.run(["wtype", "-k", "Return"], capture_output=True)
+        time.sleep(0.8)
+    return True
+
+
+def launch(cmd):
+    runner = ["uwsm-app", "--"] if shutil_which("uwsm-app") else []
+    subprocess.Popen(["setsid", "-f", *runner, *cmd], stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def shutil_which(name):
+    from shutil import which
+    return which(name)
+
+
+def wait_new(before, pattern):
+    deadline = time.time() + WAIT
+    while time.time() < deadline:
+        time.sleep(0.4)
+        for c in clients():
+            if c["address"] not in before and re.search(pattern, c["class"]):
+                time.sleep(0.6)
+                return c["address"]
+    return None
+
+
+def join_group(addr, head):
+    c = client(addr)
+    if not c or head in (c.get("grouped") or []):
+        return True
+    focus(addr)
+    for d in ("l", "r", "u", "d"):
+        dispatch(f'hl.dsp.window.move({{ into_group = "{d}" }})')
+        time.sleep(0.25)
+        c = client(addr)
+        if c and head in (c.get("grouped") or []):
+            return True
+        if c and c.get("grouped"):
+            dispatch("hl.dsp.window.move({ out_of_group = true })")
+            time.sleep(0.25)
+    return False
+
+
+# ----------------------------------------------------------------- browsers
+
+def browser(name):
+    b = BROWSERS.get(str(name).lower())
+    if not b:
+        return None
+    return {**b, "dir": os.path.expanduser(b["dir"])}
+
+
+def profiles(b):
+    """{lower name or dir: dir} for one browser."""
+    try:
+        cache = json.load(open(os.path.join(b["dir"], "Local State")))["profile"]["info_cache"]
+    except (OSError, ValueError, KeyError):
+        return {}
+    out = {}
+    for d, v in cache.items():
+        out[d.lower()] = d
+        out[str(v.get("name", d)).lower()] = d
+    return out
+
+
+def profile_names(b):
+    try:
+        cache = json.load(open(os.path.join(b["dir"], "Local State")))["profile"]["info_cache"]
+    except (OSError, ValueError, KeyError):
+        return {}
+    return {d: str(v.get("name", d)) for d, v in cache.items()}
+
+
+class _Pickle:
+    def __init__(s, b):
+        s.b, s.o = b, 4
+    def i32(s):
+        v = struct.unpack_from("<i", s.b, s.o)[0]; s.o += 4; return v
+    def str8(s):
+        n = s.i32(); v = s.b[s.o:s.o + n].decode("utf-8", "replace"); s.o += (n + 3) & ~3; return v
+    def str16(s):
+        n = s.i32(); v = s.b[s.o:s.o + 2 * n].decode("utf-16-le", "replace"); s.o += (2 * n + 3) & ~3; return v
+
+
+def session_windows(b, profile_dir):
+    """Open windows of one profile, from its newest SNSS session file (read only)."""
+    sdir = os.path.join(b["dir"], profile_dir, "Sessions")
+    try:
+        files = sorted((os.path.join(sdir, f) for f in os.listdir(sdir) if f.startswith("Session_")), key=os.path.getmtime)
+    except OSError:
+        return []
+    if not files:
+        return []
+    data = open(files[-1], "rb").read()
+    if data[:4] != b"SNSS":
+        return []
+    tabs, wins, o = {}, {}, 8
+    tab = lambda t: tabs.setdefault(t, {"win": None, "idx": 0, "navs": {}, "sel": 0, "closed": False})
+    win = lambda w: wins.setdefault(w, {"closed": False, "app": "", "active": 0})
+    while o + 2 <= len(data):
+        (size,) = struct.unpack_from("<H", data, o); o += 2
+        if size == 0 or o + size > len(data):
+            break
+        cid, body = data[o], data[o + 1:o + size]; o += size
+        try:
+            if cid == 0:
+                w, t = struct.unpack_from("<ii", body); tab(t)["win"] = w; win(w)
+            elif cid == 2:
+                t, i = struct.unpack_from("<ii", body); tab(t)["idx"] = i
+            elif cid == 6:
+                pk = _Pickle(body); t = pk.i32(); i = pk.i32(); url = pk.str8(); title = pk.str16()
+                tab(t)["navs"][i] = (url, title)
+            elif cid == 7:
+                t, i = struct.unpack_from("<ii", body); tab(t)["sel"] = i
+            elif cid == 8:
+                w, i = struct.unpack_from("<ii", body); win(w)["active"] = i
+            elif cid == 15:
+                pk = _Pickle(body); w = pk.i32(); win(w)["app"] = pk.str8()
+            elif cid == 16:
+                tab(struct.unpack_from("<i", body)[0])["closed"] = True
+            elif cid == 17:
+                win(struct.unpack_from("<i", body)[0])["closed"] = True
+        except (struct.error, IndexError):
+            pass
+    out = []
+    for wid, w in wins.items():
+        if w["closed"] or w["app"]:
+            continue
+        ts = sorted((t for t in tabs.values() if t["win"] == wid and not t["closed"] and t["navs"]), key=lambda t: t["idx"])
+        if not ts:
+            continue
+        items = [t["navs"].get(t["sel"], list(t["navs"].values())[-1]) for t in ts]
+        active = items[min(max(w["active"], 0), len(items) - 1)][1]
+        out.append({"tabs": [u for u, _ in items if not re.match(r"^(chrome|brave|edge|vivaldi)://newtab", u)],
+                    "titles": [t for _, t in items], "active": active})
+    return out
+
+
+def _norm(title):
+    return re.sub(r"\(\d+\+?\)|\d+", "", title or "").strip().lower()
+
+
+def strip_suffix(title):
+    return re.sub(r"\s+-\s+(Brave|Chromium|Google Chrome|Microsoft​? Edge|Vivaldi)$", "", title or "")
+
+
+def match_browser_windows(hypr_wins, candidates):
+    """hypr_wins: Hyprland clients; candidates: [(browser, profile name, session window)]."""
+    used, out = set(), {}
+    for exact in (True, False):
+        for c in hypr_wins:
+            if c["address"] in out:
+                continue
+            want = strip_suffix(c["title"])
+            best, score = None, 0.0
+            for i, (bname, prof, sw) in enumerate(candidates):
+                if i in used or BROWSERS[bname]["class"] != c["class"]:
+                    continue
+                if exact:
+                    s = 1.0 if sw["active"] == want else 0.0
+                else:
+                    s = max((difflib.SequenceMatcher(None, _norm(t), _norm(want)).ratio() for t in sw["titles"]), default=0)
+                if s > score:
+                    best, score = i, s
+            if best is not None and score >= (1.0 if exact else 0.6):
+                used.add(best)
+                out[c["address"]] = candidates[best]
+    return out
+
+
+# ------------------------------------------------------------------- spaces
+
+def find(cfg, args):
+    if not args:
+        return sorted(cfg["spaces"], key=lambda s: (block_of(s["monitor"]), s["workspace"]))
+    out = []
+    for a in args:
+        m = [s for s in cfg["spaces"] if s["name"].lower() == a.lower()] or \
+            [s for s in cfg["spaces"] if str(s["workspace"]) == a]
+        if not m:
+            die(f"no space '{a}'. Spaces: {', '.join(s['name'] for s in cfg['spaces']) or 'none yet'}")
+        out += m
+    return out
+
+
+def windows_of(space):
+    return [w for g in space["groups"] for w in g["windows"]]
+
+
+def space_patterns(space):
+    pats = set()
+    for w in windows_of(space):
+        if "browser" in w:
+            b = browser(w["browser"])
+            if b:
+                pats.add("^" + re.escape(b["class"]) + "$")
+        elif w.get("class"):
+            pats.add(w["class"])
+    return pats
+
+
+def space_windows(space, wid, cl=None):
+    pats = space_patterns(space)
+    return [c for c in (cl if cl is not None else clients())
+            if c["workspace"]["id"] == wid and any(re.search(p, c["class"]) for p in pats)]
+
+
+def open_window(w, wid):
+    if "browser" in w:
+        b = browser(w["browser"])
+        if not b:
+            print(f"  ! unknown browser '{w['browser']}' (supported: {', '.join(BROWSERS)})")
+            return None
+        exe = next((x for x in b["bins"] if shutil_which(x)), None)
+        if not exe:
+            print(f"  ! {w['browser']} is not installed")
+            return None
+        prof = profiles(b).get(str(w.get("profile", "Default")).lower())
+        if not prof:
+            print(f"  ! {w['browser']} has no profile called '{w.get('profile')}'")
+            return None
+        tabs = [str(t) for t in w.get("tabs", [])]
+        before = {c["address"] for c in clients()}
+        launch([exe, f"--profile-directory={prof}", "--new-window", *tabs])
+        addr = wait_new(before, "^" + re.escape(b["class"]) + "$")
+        label = f"{w['browser']} {w.get('profile')}: {tabs[0] if tabs else 'new window'}"
+    elif "app" in w:
+        pattern = w.get("class") or ""
+        existing = [] if w.get("new") else [c for c in clients() if pattern and re.search(pattern, c["class"])]
+        if existing:
+            addr = existing[0]["address"]
+            label = f"{w['app']} (already open, moved here)"
+            for extra in existing[1:]:
+                move_to(extra["address"], wid)
+        else:
+            before = {c["address"] for c in clients()}
+            launch(shlex.split(w["app"]))
+            addr = wait_new(before, pattern or ".")
+            label = w["app"]
+    else:
+        print(f"  ! a window needs browser or app: {w}")
+        return None
+    if not addr:
+        print(f"  ! timed out waiting for {label}")
+        return None
+    move_to(addr, wid)
+    print(f"  + {label}")
+    return addr
+
+
+def up(cfg, spaces, force=False):
+    opened = []
+    for s in spaces:
+        wid = ws_id(s)
+        if not s["groups"]:
+            continue
+        if not force and space_windows(s, wid):
+            print(f"{s['name']} (workspace {s['workspace']}): already open")
+            continue
+        print(f"{s['name']} (workspace {s['workspace']}):")
+        focus_ws(wid)
+        for g in s["groups"]:
+            wins = g["windows"]
+            head = last = None
+            for w in wins:
+                if last:
+                    focus(last)  # new windows join the focused group, after it
+                addr = open_window(w, wid)
+                if not addr:
+                    continue
+                if head is None:
+                    head = addr
+                    c = client(addr)
+                    if c and c.get("grouped") and len(wins) > 1:
+                        focus(addr)
+                        dispatch("hl.dsp.window.move({ out_of_group = true })")
+                        time.sleep(0.3)
+                    if len(wins) > 1:
+                        c = client(addr)
+                        if c and not c.get("grouped"):
+                            focus(addr)
+                            dispatch("hl.dsp.group.toggle()")
+                            time.sleep(0.3)
+                elif not join_group(addr, head):
+                    print(f"  ! couldn't add that window to group '{g['name']}'")
+                last = addr
+            if head:
+                focus(head)
+        opened.append(s)
+    return opened
+
+
+def reset(cfg, spaces):
+    ready = []
+    for s in spaces:
+        wid = ws_id(s)
+        wins = space_windows(s, wid)
+        print(f"{s['name']}: closing {len(wins)} window(s)")
+        for c in wins:
+            dispatch(f'hl.dsp.window.close({{ window = "address:{c["address"]}" }})')
+        # A window still there is showing "close all tabs?" or "leave site?":
+        # confirm it. Never kill the browser: one process serves every profile.
+        for _ in range(3):
+            time.sleep(1.5)
+            stuck = space_windows(s, wid)
+            if not stuck:
+                break
+            for c in stuck:
+                confirm_close(c["address"])
+        deadline, warned = time.time() + 90, False
+        while time.time() < deadline and space_windows(s, wid):
+            if not warned:
+                print("  a window is asking to confirm closing: click Close (waiting up to 90s)"
+                      + ("" if shutil_which("wtype") else "; install wtype to have Spacekeeper confirm it"))
+                warned = True
+            time.sleep(0.5)
+        if space_windows(s, wid):
+            print(f"  ! windows still open; not reopening {s['name']}")
+            continue
+        ready.append(s)
+        time.sleep(0.5)
+    up(cfg, ready, force=True)
+
+
+def proc_cmdline(pid):
+    try:
+        args = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        return shlex.join(a.decode() for a in args if a)
+    except OSError:
+        return ""
+
+
+def snapshot(cfg, spaces, print_only=False):
+    every = len(spaces) == len(cfg["spaces"])
+    cl = clients()
+    by_addr = {c["address"]: c for c in cl}
+    rows = blocks()
+    dblock = default_block(rows)
+
+    candidates = []
+    for bname in BROWSERS:
+        b = browser(bname)
+        if not os.path.isdir(b["dir"]):
+            continue
+        for d, n in profile_names(b).items():
+            candidates += [(bname, n, sw) for sw in session_windows(b, d)]
+    bmatch = match_browser_windows([c for c in cl if any(c["class"] == b["class"] for b in BROWSERS.values())], candidates)
+    known_apps = [w for s in cfg["spaces"] for w in windows_of(s) if "app" in w]
+
+    occupied = {}
+    for c in cl:
+        if c["workspace"]["id"] > 0:
+            occupied.setdefault(c["workspace"]["id"], []).append(c)
+
+    def capture(wins, old_names, name):
+        seen, groups = set(), []
+        for c in sorted(wins, key=lambda c: (c["at"][0], c["at"][1])):
+            if c["address"] in seen:
+                continue
+            members = [a for a in (c["grouped"] or [c["address"]]) if a in by_addr]
+            seen.update(members)
+            groups.append(members)
+        out, skipped, used = [], [], []
+        for gi, members in enumerate(groups):
+            entries, pids = [], set()
+            for a in members:
+                c = by_addr[a]
+                m = bmatch.get(a)
+                if m:
+                    entries.append({"browser": m[0], "profile": m[1], "tabs": m[2]["tabs"], "_note": m[2]["active"]})
+                    continue
+                if any(c["class"] == b["class"] for b in BROWSERS.values()):
+                    skipped.append(f"browser window '{c['title'][:40]}' (not in the browser's session file yet; try again in a few seconds)")
+                    continue
+                app = next((w for w in known_apps if w.get("class") and re.search(w["class"], c["class"])), None)
+                wa = WEBAPP_RE.match(c["class"])
+                if app and app.get("new"):
+                    # One entry per process: each terminal is its own window.
+                    if (c["class"], c["pid"]) in pids:
+                        continue
+                    pids.add((c["class"], c["pid"]))
+                    entries.append({**app, "_note": c["title"][:60]})
+                elif app:
+                    if any(u is app for u in used):
+                        continue
+                    used.append(app)
+                    entries.append(app)
+                elif wa:
+                    dom = wa.group(1)
+                    entries.append({"app": f"omarchy-launch-webapp https://{dom}/", "class": "-" + re.escape(dom) + "__"})
+                else:
+                    if (c["class"], c["pid"]) in pids:
+                        continue
+                    pids.add((c["class"], c["pid"]))
+                    cmd = proc_cmdline(c["pid"])
+                    if not cmd:
+                        skipped.append(f"{c['class']} '{c['title'][:40]}' (start command unknown)")
+                        continue
+                    entries.append({"app": cmd, "class": "^" + re.escape(c["class"]) + "$", "new": True, "_note": c["title"][:60]})
+            if entries:
+                gname = old_names[gi] if gi < len(old_names) else (name if gi == 0 else f"{name} {gi + 1}")
+                out.append({"name": gname, "windows": entries})
+        return out, skipped
+
+    def owns(s, wins):
+        pats = space_patterns(s)
+        return any(any(re.search(p, c["class"]) for p in pats) for c in wins)
+
+    def slot_and_monitor(wid):
+        b, slot = (wid - 1) // 10, (wid - 1) % 10 + 1
+        if b == dblock:
+            return slot, ""
+        row = next((r for r in rows if r[0] == b), None)
+        return slot, (row[2] or row[1]) if row else ""
+
+    claimed = {}
+    for s in cfg["spaces"]:
+        wid = ws_id(s)
+        if s in spaces and not owns(s, occupied.get(wid, [])):
+            for other, wins in sorted(occupied.items()):
+                if other in claimed.values() or any(ws_id(t) == other and owns(t, wins) for t in cfg["spaces"]):
+                    continue
+                if owns(s, wins):
+                    slot, mon = slot_and_monitor(other)
+                    print(f"{s['name']}: its windows are on workspace {slot} now, moving it there")
+                    s["workspace"], s["monitor"] = slot, mon
+                    wid = other
+                    break
+        if owns(s, occupied.get(wid, [])):
+            claimed[s["name"]] = wid
+
+    for s in spaces:
+        wid = claimed.get(s["name"])
+        if wid is None:
+            print(f"{s['name']}: none of its windows are open, kept as it was")
+            continue
+        groups, skipped = capture(occupied[wid], [g["name"] for g in s["groups"]], s["name"])
+        if groups:
+            s["groups"] = groups
+            print(f"{s['name']} (workspace {s['workspace']}): {len(groups)} group(s), {sum(len(g['windows']) for g in groups)} window(s)")
+        for x in skipped:
+            print(f"  - left out: {x}")
+
+    if every:
+        for wid, wins in sorted(occupied.items()):
+            if wid in claimed.values():
+                continue
+            slot, mon = slot_and_monitor(wid)
+            name = f"Workspace {slot}" + (f" ({mon})" if mon else "")
+            groups, skipped = capture(wins, [], name)
+            if groups:
+                cfg["spaces"].append({"name": name, "workspace": slot, "monitor": mon, "pin": [], "groups": groups})
+                print(f"{name}: new, {len(groups)} group(s). Rename it in the config.")
+            for x in skipped:
+                print(f"  - left out: {x}")
+    cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"], rows), s["workspace"]))
+
+    if print_only:
+        print("\n" + dump(cfg))
+        return
+    backup = save(cfg)
+    print(f"Saved {CONFIG}" + (f" (previous version: {os.path.basename(backup)})" if backup else ""))
+
+
+def status(cfg):
+    cl = clients()
+    out = []
+    for s in cfg["spaces"]:
+        wid = ws_id(s)
+        out.append({"name": s["name"], "workspace": s["workspace"], "id": wid, "monitor": s["monitor"],
+                    "open": len(space_windows(s, wid, cl)), "windows": sum(len(g["windows"]) for g in s["groups"]),
+                    "pin": s["pin"]})
+    return {"config": CONFIG, "exists": os.path.exists(CONFIG), "settings": cfg["settings"], "spaces": out}
+
+
+def pins(cfg):
+    return [{"pattern": p, "id": ws_id(s), "space": s["name"]} for s in cfg["spaces"] for p in s["pin"]]
+
+
+def main():
+    argv = sys.argv[1:]
+    cmd = argv[0] if argv else "help"
+    rest = [a for a in argv[1:] if not a.startswith("--")]
+    if cmd in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return
+    cfg = load()
+    if cmd == "up":
+        if not cfg["spaces"]:
+            die("nothing saved yet: arrange your workspaces, then run 'spacekeeper snapshot'")
+        opened = up(cfg, find(cfg, rest))
+        if not rest and opened:
+            focus_ws(min(ws_id(s) for s in cfg["spaces"]))
+    elif cmd == "reset":
+        if not rest:
+            die("say which space: spacekeeper reset <space>")
+        reset(cfg, find(cfg, rest))
+    elif cmd == "snapshot":
+        snapshot(cfg, find(cfg, rest), print_only="--print" in argv)
+    elif cmd == "list":
+        for s in status(cfg)["spaces"]:
+            print(f"{s['workspace']:>2}  {s['name']:<16} {s['open']} of its windows open" + (f"  (pinned: {', '.join(s['pin'])})" if s["pin"] else ""))
+    elif cmd == "status":
+        print(json.dumps(status(cfg)))
+    elif cmd == "pins":
+        print(json.dumps(pins(cfg)))
+    else:
+        die(f"unknown command '{cmd}'. Try: spacekeeper help")
+
+
+if __name__ == "__main__":
+    main()

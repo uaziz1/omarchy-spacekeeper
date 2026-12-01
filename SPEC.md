@@ -1,0 +1,125 @@
+# Spacekeeper: spec (v0.1)
+
+Spacekeeper gives each Hyprland workspace a name and a saved set of windows:
+which apps, which browser profile with which tabs, how they are grouped
+(Super+G), and which apps always belong there. One command or click opens all
+of it after a reboot, and pinned apps always land on their own workspace.
+
+Id `io.github.uaziz1.spacekeeper`, MIT, public on the Omarchy plugin marketplace.
+
+## What it is not
+
+- Not a tiling preset tool. Window sizes and split ratios are left to the
+  workspace's own layout (dwindle / scrolling / floating). Compare *Workspace
+  Presets* (ubruckhaus.simple-tile), which sets window limits and layouts and
+  restores apps by geometry. Spacekeeper is about *what* is on a workspace:
+  browser profiles and exact tabs, window groups, names, and pinning.
+- Not a session manager for terminals: it can start a terminal, not bring back
+  what was running in it.
+
+## Parts
+
+| Part | Kind | What it does |
+|---|---|---|
+| Engine | `bin/spacekeeper` (Python 3, standard library only) | `up`, `reset`, `snapshot`, `list`, `status --json`. Does all window work through `hyprctl`. |
+| Service | `service` (`Service.qml`) | Runs the engine, watches Hyprland for new windows and moves pinned ones, optional open-at-login, IPC target `spacekeeper`. |
+| Bar widget | `bar-widget` (`BarWidget.qml`) | Shows the current workspace's name (or all of them); click opens the panel. Separate from Omarchy's workspaces widget, which stays. |
+| Panel | from the bar widget | List of spaces: open / reset / snapshot each, snapshot all, open all, edit config. |
+| Menu | user extension snippet | Omarchy menu → Spacekeeper entries (README gives the snippet; not written by the plugin). |
+
+Python is always present on Omarchy (uwsm depends on it). No other
+required dependencies (no PyYAML). Optional: `wtype`, to confirm browser
+close dialogs during reset.
+
+## Config: `~/.config/omarchy/spacekeeper.toml`
+
+TOML: readable and easy to fix by hand, readable by Python's built-in
+`tomllib`. Spacekeeper writes it (snapshot) with a small writer of its own and
+keeps a backup `spacekeeper.toml.bak.<epoch>` (last 10 kept).
+
+```toml
+# Spacekeeper: written by "Snapshot"; safe to edit by hand.
+
+[settings]
+open_at_login = false        # open every space when the shell starts
+follow_pinned = true         # launching a pinned app takes you to its space
+
+[[space]]
+name = "CC"
+workspace = 3                # slot on the monitor (1-10)
+monitor = ""                 # optional: connector or description; "" = first monitor
+pin = ["slack"]              # window classes (regex) that always open here
+
+  [[space.group]]            # one Super+G group; windows become its tabs, in order
+  name = "CC"
+
+    [[space.group.window]]
+    browser = "brave"        # brave | chromium | chrome | edge | vivaldi
+    profile = "CC"           # profile name as shown in the browser
+    tabs = [
+      "https://mail.google.com/",
+      "https://calendar.google.com/",
+    ]
+
+    [[space.group.window]]
+    app = "slack"            # command to start it
+    class = "^Slack$"        # how to recognise its window (regex)
+    new = false              # true = always start a fresh one (terminals)
+```
+
+## Behaviour
+
+- **up [space…]**: for each space whose workspace has none of its windows:
+  focus the workspace, start windows one at a time, group them (first window
+  toggles a group, later ones join it), in file order. An app already open
+  elsewhere is moved, not restarted (unless `new = true`). Skips spaces that
+  are already open. Opening everything ends on the lowest workspace.
+- **reset space**: close that space's windows on its workspace and open it
+  again. Browser "close all tabs?" and "leave site?" dialogs are confirmed
+  with Enter through `wtype` when it is installed (optional; Hyprland's own
+  `send_key_state` did not reach Chromium's dialog reliably in testing);
+  without it the user clicks Close. Never kills the browser
+  process (it is shared by every profile and workspace). If a window still
+  will not close, wait up to 90 s for the user, then skip.
+- **snapshot [space…]**: write what is open back into the config. Groups
+  from Hyprland, browser profile + tabs from the browser's own session file,
+  matched to windows by active tab title. Spaces follow their windows to a new
+  workspace number; occupied workspaces no space covers become new
+  `Workspace N` spaces (snapshot-all only). Unknown apps are saved from their
+  command line with `new = true`.
+- **Pinning**: the service listens for `openwindow` events; a window whose
+  class matches a space's `pin` is moved to that space's workspace (and
+  focused there when `follow_pinned`). Nothing is written to the user's
+  Hyprland config. A pinned window may show for a moment where it was
+  launched before it moves.
+- **Multiple monitors**: workspace numbers are slots on the space's monitor,
+  using Omarchy's per-monitor blocks of ten
+  (`~/.local/state/omarchy/monitor-workspaces`).
+
+## IPC and CLI
+
+`omarchy-shell spacekeeper up [name] | reset <name> | snapshot [name] | list | status | panel`
+
+The engine also runs directly:
+`~/.config/omarchy/plugins/io.github.uaziz1.spacekeeper/bin/spacekeeper …`;
+README shows an optional alias.
+
+## Browsers
+
+Chromium-family only in v0.1 (same profile, command-line and session format):
+Brave, Chromium, Google Chrome, Microsoft Edge, Vivaldi. Firefox later.
+
+## Safety
+
+- Window titles and tab titles are untrusted: shown with `Text.PlainText`,
+  never put into shell commands; the engine is called with an argument list.
+- Config `app` commands are the user's own; run without a shell
+  (`shlex.split`).
+- Never edits `~/.config/hypr/`, `shell.json` (except the bar placement the
+  user does with `omarchy plugin enable`) or browser files; browser session
+  files are only read.
+
+## Not in v0.1
+
+Firefox; restoring split ratios; per-tab pinning; restoring terminal contents;
+translations beyond English (strings are in `i18n/en.json`, ready for more).
