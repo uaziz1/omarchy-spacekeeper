@@ -558,53 +558,39 @@ Panel {
 
         // ------------------------------------------------------ history view
 
-        Item {
+        Button {
+          id: backButton
+          visible: root.view === "history"
+          iconText: "󰁍"
+          text: strings.t("history.back", "Spaces")
+          foreground: root.fg
+          fontFamily: root.fontFamily
+          fontSize: Style.font.bodySmall
+          onClicked: root.showSpaces()
+        }
+
+        // What a restore does with the windows that are open now.
+        Toggle {
           visible: root.view === "history"
           width: parent.width
-          implicitHeight: Math.max(backButton.implicitHeight, windowsToggle.implicitHeight)
-
-          Button {
-            id: backButton
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            iconText: "󰁍"
-            text: strings.t("history.back", "Spaces")
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            onClicked: root.showSpaces()
-          }
-
-          Row {
-            id: windowsToggle
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(8)
-
-            PlainLabel {
-              anchors.verticalCenter: parent.verticalCenter
-              opacity: 0.8
-              text: strings.t("history.putWindowsBack", "Put windows back")
-            }
-
-            ToggleSwitch {
-              anchors.verticalCenter: parent.verticalCenter
-              checked: root.putWindowsBack
-              foreground: root.fg
-              onToggled: root.putWindowsBack = !root.putWindowsBack
-            }
-          }
+          checked: root.putWindowsBack
+          label: strings.t("history.moveWindows", "Move open windows too")
+          description: root.putWindowsBack
+            ? strings.t("history.moveWindowsOn", "Restoring also moves your open windows to the workspaces they had in that version.")
+            : strings.t("history.moveWindowsOff", "Restoring only changes the saved setup; open windows stay where they are.")
+          foreground: root.fg
+          fontFamily: root.fontFamily
+          titleSize: Style.font.body
+          onClicked: root.putWindowsBack = !root.putWindowsBack
         }
 
         PlainLabel {
           visible: root.view === "history"
           width: parent.width
           wrapMode: Text.Wrap
-          opacity: 0.55
+          opacity: 0.7
           font.pixelSize: Style.font.caption
-          text: root.putWindowsBack
-            ? strings.t("history.hintWindows", "Restoring saves the current setup first, so you can undo it here. Open windows move back to their old workspaces.")
-            : strings.t("history.hint", "Restoring saves the current setup first, so you can undo it here. Open windows stay where they are.")
+          text: strings.t("history.undoHint", "Restoring saves the current setup first, so you can undo it from this list.")
         }
 
         Column {
@@ -716,54 +702,56 @@ Panel {
 
         PanelSeparator { visible: root.view === "spaces"; foreground: root.fg }
 
-        Row {
+        Item {
           id: footer
           visible: root.view === "spaces"
           width: parent.width
-          spacing: Style.space(6)
-          readonly property real cell: (width - spacing * 3) / 4
+          implicitHeight: footerButtons.implicitHeight
+
+          Row {
+            id: footerButtons
+            anchors.left: parent.left
+            spacing: Style.space(6)
+
+            Button {
+              enabled: root.configExists
+              iconText: "󰐊"
+              text: strings.t("footer.openAll", "Open all")
+              bordered: true
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.openAll()
+            }
+            Button {
+              iconText: "󰄀"
+              text: strings.t("footer.snapshotAll", "Snapshot all")
+              bordered: true
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.snapshotAll()
+            }
+            Button {
+              enabled: root.configExists
+              iconText: "󰋚"
+              text: strings.t("footer.history", "History")
+              bordered: true
+              foreground: root.fg
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onClicked: root.showHistory()
+            }
+          }
 
           Button {
-            width: footer.cell
-            enabled: root.configExists
-            iconText: "󰐊"
-            text: strings.t("footer.openAll", "Open all")
-            bordered: true
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            onClicked: root.openAll()
-          }
-          Button {
-            width: footer.cell
-            iconText: "󰄀"
-            text: strings.t("footer.snapshotAll", "Snapshot all")
-            bordered: true
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            onClicked: root.snapshotAll()
-          }
-          Button {
-            width: footer.cell
-            enabled: root.configExists
-            iconText: "󰋚"
-            text: strings.t("footer.history", "History")
-            bordered: true
-            foreground: root.fg
-            fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
-            onClicked: root.showHistory()
-          }
-          Button {
-            width: footer.cell
+            anchors.right: parent.right
+            anchors.verticalCenter: footerButtons.verticalCenter
             enabled: root.configExists
             iconText: "󰈙"
-            text: strings.t("footer.edit", "Edit file")
-            bordered: true
+            tooltipText: strings.t("footer.edit", "Edit the config file")
             foreground: root.fg
             fontFamily: root.fontFamily
-            fontSize: Style.font.bodySmall
             onClicked: root.editConfig()
           }
         }

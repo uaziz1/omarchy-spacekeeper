@@ -48,15 +48,15 @@ The bar shows the name of the space you are on. In the panel:
 | *Workspace 8 · not saved* | a workspace with windows that isn't a space yet: 󰄀 saves it, 󰏫 names and saves it |
 | 󰑓 Reset | close that space's windows and open them again, with exactly the saved tabs |
 | 󰄀 Snapshot | save what is open on that space now |
-| Open all / Snapshot all / Edit file | as it says; Edit file opens the config in your editor |
+| Open all / Snapshot all / History | as it says; 󰈙 at the right opens the config file in your editor |
 
 ### History
 
 Every snapshot, rename, move, swap and restore saves the previous setup as
 a version (the last 10 are kept). **History** in the panel lists them with
 the time and what changed; **Restore** brings one back. Restoring saves the
-current setup first, so you can undo a restore the same way. With **Put
-windows back** on, open windows move back to the workspaces they had in
+current setup first, so you can undo a restore the same way. With **Move
+open windows too** on, open windows move back to the workspaces they had in
 that version; off, only the saved setup changes.
 
 ```bash

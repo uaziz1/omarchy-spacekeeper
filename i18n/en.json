@@ -10,7 +10,7 @@
   "row.snapshot": "Snapshot: save what is open on it now",
   "footer.openAll": "Open all",
   "footer.snapshotAll": "Snapshot all",
-  "footer.edit": "Edit file",
+  "footer.edit": "Edit the config file",
   "row.drag": "Drag to move this space there; the ones in between shift along. Hold Shift when dropping to swap just the two. Ctrl+↑/↓ moves by one.",
   "row.rename": "Rename (r)",
   "panel.dragHint": "drag 󰆾 to move · Shift+drag to swap",
@@ -20,11 +20,12 @@
   "row.notSaved": "not saved",
   "row.save": "Save it as a space",
   "history.back": "Spaces",
-  "history.putWindowsBack": "Put windows back",
-  "history.hintWindows": "Restoring saves the current setup first, so you can undo it here. Open windows move back to their old workspaces.",
-  "history.hint": "Restoring saves the current setup first, so you can undo it here. Open windows stay where they are.",
   "history.empty": "No earlier versions yet. Every snapshot, rename, move and swap saves one (the last 10 are kept).",
   "history.current": "current",
   "history.restore": "Restore",
-  "footer.history": "History"
+  "footer.history": "History",
+  "history.moveWindows": "Move open windows too",
+  "history.moveWindowsOn": "Restoring also moves your open windows to the workspaces they had in that version.",
+  "history.moveWindowsOff": "Restoring only changes the saved setup; open windows stay where they are.",
+  "history.undoHint": "Restoring saves the current setup first, so you can undo it from this list."
 }
