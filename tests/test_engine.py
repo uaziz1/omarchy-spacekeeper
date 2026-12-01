@@ -122,10 +122,14 @@ class EngineTest(unittest.TestCase):
     def test_save_never_removes_config_and_backups_are_unique(self):
         self.write(self.space("A", 1, "foot"))
         cfg = self.sk.load()
-        backups = {self.sk.save(cfg) for _ in range(3)}
-        self.assertEqual(len(backups), 3, "two saves in one second must not share a backup")
+        for i in range(3):
+            cfg["spaces"][0]["name"] = f"A{i}"
+            self.sk.save(cfg)
+        baks = [f for f in os.listdir(self.tmp.name) if ".bak." in f]
+        self.assertEqual(len(baks), 3, "two saves in one second must not share a backup")
         self.assertTrue(os.path.exists(self.sk.CONFIG))
-        for _ in range(15):
+        for i in range(15):
+            cfg["spaces"][0]["name"] = f"B{i}"
             self.sk.save(cfg)
         self.assertLessEqual(len([f for f in os.listdir(self.tmp.name) if ".bak." in f]), self.sk.KEEP_BACKUPS)
 
@@ -219,6 +223,7 @@ class EngineTest(unittest.TestCase):
     def test_history_describes_each_version(self):
         self.write(self.space("A", 1, "foot") + self.space("B", 2, "kitty"))
         self.use(FakeHyprland({1: ["foot"], 2: ["kitty"]}))
+        self.sk.MERGE_SECONDS = -1
         self.run_cli("rename", "A", "Alpha")
         self.run_cli("swap", "Alpha", "B")
         h = self.history()
@@ -226,6 +231,7 @@ class EngineTest(unittest.TestCase):
         self.assertEqual([x["name"] for x in h[2]["spaces"]], ["A", "B"])
 
     def test_restore_brings_back_a_version_and_can_be_undone(self):
+        self.sk.MERGE_SECONDS = -1
         self.write(self.space("A", 1, "foot"))
         original = self.config()
         self.use(FakeHyprland({1: ["foot"]}))
@@ -252,12 +258,45 @@ class EngineTest(unittest.TestCase):
     def test_history_keeps_ten_versions(self):
         self.write(self.space("A", 1, "foot"))
         self.use(FakeHyprland({1: ["foot"]}))
+        self.sk.MERGE_SECONDS = -1  # every rename its own version
         for i in range(14):
             self.run_cli("rename", "A" if i % 2 == 0 else "Alpha", "Alpha" if i % 2 == 0 else "A")
         h = self.history()
         self.assertEqual(len(h), 1 + self.sk.KEEP_BACKUPS)
         with open(self.sk.CONFIG + ".history.json") as f:
             self.assertEqual(len(json.load(f)["versions"]), self.sk.KEEP_BACKUPS)
+
+    def test_quick_edits_share_one_version(self):
+        self.write(self.space("A", 1, "foot") + self.space("B", 2, "kitty") + self.space("C", 3, "gimp"))
+        self.use(FakeHyprland({1: ["foot"], 2: ["kitty"], 3: ["gimp"]}))
+        self.run_cli("move", "A", "C")
+        self.run_cli("swap", "B", "C")
+        self.run_cli("rename", "B", "Bee")
+        h = self.history()
+        self.assertEqual(len(h), 2, [v["action"] for v in h])  # now + the version before the burst
+        self.assertTrue(h[0]["action"].startswith("3 changes: Moved A to 3"), h[0]["action"])
+
+    def test_unchanged_snapshot_adds_no_version(self):
+        self.write(self.space("A", 1, "foot"))
+        self.use(FakeHyprland({1: ["foot"]}))
+        self.run_cli("snapshot")          # first snapshot writes the canonical form
+        before = len(self.history())
+        code, out, _ = self.run_cli("snapshot")
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing changed", out)
+        self.assertEqual(len(self.history()), before)
+
+    def test_history_says_what_restoring_changes(self):
+        self.sk.MERGE_SECONDS = -1
+        self.write(self.space("A", 1, "foot") + self.space("B", 2, "kitty"))
+        self.use(FakeHyprland({1: ["foot"], 2: ["kitty"]}))
+        self.run_cli("swap", "A", "B")
+        self.run_cli("rename", "A", "Alpha")
+        h = self.history()
+        kinds = {(c["kind"], c.get("name") or c.get("to")) for c in h[2]["changes"]}  # the original version
+        self.assertIn(("renamed", "A"), kinds)
+        self.assertIn(("moved", "A"), kinds)
+        self.assertIn(("moved", "B"), kinds)
 
     def test_actions_signal_the_panel(self):
         self.write(self.space("A", 1, "foot"))

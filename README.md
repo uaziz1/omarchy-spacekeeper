@@ -53,8 +53,11 @@ The bar shows the name of the space you are on. In the panel:
 ### History
 
 Every snapshot, rename, move, swap and restore saves the previous setup as
-a version (the last 10 are kept). **History** in the panel lists them with
-the time and what changed; **Restore** brings one back. Restoring saves the
+a version (the last 10 are kept). Moves, swaps and renames made within a
+minute of each other count as one version, and a snapshot that changes
+nothing doesn't use one up. **History** in the panel lists the versions
+with the time, what produced each one and what restoring it would change
+("Restoring: CC 4→3 · +Notes"); **Restore** (press twice) brings one back. Restoring saves the
 current setup first, so you can undo a restore the same way. With **Move
 open windows too** on, open windows move back to the workspaces they had in
 that version; off, only the saved setup changes.
@@ -79,7 +82,7 @@ Keyboard, everywhere in the panel:
 
 Reset and Restore ask for a second press ("Close & reopen?", "Restore?") before they do anything.
 
-Right-click the bar icon to snapshot everything.
+Right-click the bar icon to open the History.
 
 ### Pinning
 

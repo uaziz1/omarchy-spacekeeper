@@ -1,6 +1,6 @@
 {
-  "bar.tooltip": "Spacekeeper",
-  "panel.title": "Spaces",
+  "bar.tooltip": "%1 · click: spaces · right-click: history",
+  "panel.title": "Spacekeeper",
   "panel.empty": "Nothing saved yet. Arrange your workspaces the way you like them, then press Snapshot all.",
   "row.goTo": "Go to this space",
   "row.open": "Open this space",
@@ -19,7 +19,7 @@
   "row.namePlaceholder": "Name",
   "row.notSaved": "not saved",
   "row.save": "Save it as a space (s)",
-  "history.back": "Spaces",
+  "history.back": "Spacekeeper",
   "history.empty": "No earlier versions yet. Every snapshot, rename, move and swap saves one (the last 10 are kept).",
   "history.current": "current",
   "history.restore": "Restore",
@@ -29,5 +29,12 @@
   "history.moveWindowsOff": "Restoring only changes the saved setup; open windows stay where they are.",
   "history.undoHint": "Restoring saves the current setup first, so you can undo it from this list.",
   "row.resetConfirm": "Close & reopen?",
-  "history.restoreConfirm": "Restore?"
+  "history.restoreConfirm": "Restore?",
+  "history.same": "Same as now",
+  "history.restoring": "Restoring: %1",
+  "change.moved": "%1 %2→%3",
+  "change.renamed": "%1 → %2",
+  "change.added": "+%1",
+  "change.removed": "−%1",
+  "change.windows": "%1: other windows"
 }

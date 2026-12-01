@@ -130,8 +130,9 @@ Brave, Chromium, Google Chrome, Microsoft Edge, Vivaldi. Firefox later.
 ## History
 
 - `save(cfg, action)` copies the old config to `spacekeeper.toml.bak.<ns>` and records in `spacekeeper.toml.history.json` what produced that version (the previous save's action) and when; the new config's action becomes `current`. 10 versions kept; entries for pruned files are dropped.
-- `history [--json]`: now + versions newest first, each with action, time and its spaces (name, workspace).
+- `history [--json]`: now + versions newest first, each with action, time, its spaces (name, workspace) and `changes` against now (moved / renamed / added / removed / windows; renames detected by identical contents). A save that changes nothing writes nothing; move/swap/rename saves within 60 s of the previous one (up to 8) merge into one version.
 - `restore <id|n> [--keep-windows]`: saves the current config as a version (so restores undo the same way), then writes the old one. Without `--keep-windows`, workspaces are first renumbered so each space (matched by name) sits where that version had it: checked trades, undone on failure, nothing saved.
+- Panel: lists scroll (capped to the screen height) with header and footer fixed; the cursor keeps its row in view; right-click on the bar opens History; the bar always has a tooltip.
 - Panel: History view (footer button or `omarchy-shell spacekeeper.panel history`), "Move open windows too" option (on by default), Restore per version, Esc back to Spaces.
 
 ## Robustness

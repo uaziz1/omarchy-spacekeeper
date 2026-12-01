@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
@@ -38,6 +39,20 @@ Panel {
   property bool putWindowsBack: true
 
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+
+  // How tall the scrolling lists may get on this screen (the rest of the
+  // panel and the bar need the remaining height).
+  readonly property real screenHeight: {
+    var window = root.QsWindow.window
+    return window && window.screen ? window.screen.height : 900
+  }
+  readonly property real listMaxHeight: Math.max(Style.space(180), screenHeight - Style.space(330))
+  readonly property real historyMaxHeight: Math.max(Style.space(180), screenHeight - Style.space(470))
+
+  function ensureVisible(flick, y, h) {
+    if (y < flick.contentY) flick.contentY = y
+    else if (y + h > flick.contentY + flick.height) flick.contentY = y + h - flick.height
+  }
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -246,6 +261,23 @@ Panel {
     return sameDay ? d.toLocaleTimeString(locale, "HH:mm") : d.toLocaleString(locale, "MMM d HH:mm")
   }
 
+  // What restoring a version would change, compared with now.
+  function changesLine(version) {
+    if (version.id === "now") return spacesLine(version)
+    var list = version.changes || []
+    if (list.length === 0) return strings.t("history.same", "Same as now")
+    var parts = []
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i]
+      if (c.kind === "moved") parts.push(strings.t("change.moved", "%1 %2→%3").arg(c.name).arg(c.from).arg(c.to))
+      else if (c.kind === "renamed") parts.push(strings.t("change.renamed", "%1 → %2").arg(c.from).arg(c.to))
+      else if (c.kind === "added") parts.push(strings.t("change.added", "+%1").arg(c.name))
+      else if (c.kind === "removed") parts.push(strings.t("change.removed", "−%1").arg(c.name))
+      else parts.push(strings.t("change.windows", "%1: other windows").arg(c.name))
+    }
+    return strings.t("history.restoring", "Restoring: %1").arg(parts.join(" · "))
+  }
+
   function spacesLine(version) {
     var parts = []
     var list = version.spaces || []
@@ -341,11 +373,20 @@ Panel {
     slotSize: root.currentName !== "" && !vertical
       ? Style.bar.iconSlot + Style.space(8) + labelMetrics.advanceWidth
       : Style.bar.iconSlot
-    tooltipText: root.currentName !== "" ? "" : strings.t("bar.tooltip", "Spacekeeper")
+    tooltipText: strings.t("bar.tooltip", "%1 · click: spaces · right-click: history")
+      .arg(root.currentName !== "" ? root.currentName : "Spacekeeper")
     onPressed: function(b) {
-      if (b === Qt.RightButton) root.snapshotAll()
+      if (b === Qt.RightButton) { root.open(); Qt.callLater(root.showHistory) }
       else root.toggle()
     }
+  }
+
+  // The widest time a history row can show, so the column fits it.
+  TextMetrics {
+    id: timeMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.bodySmall
+    text: root.whenText("2026-12-30T23:59:00")
   }
 
   TextMetrics {
@@ -400,7 +441,7 @@ Panel {
           PanelSectionHeader {
             id: header
             anchors.left: parent.left
-            text: strings.t("panel.title", "Spaces")
+            text: strings.t("panel.title", "Spacekeeper")
             foreground: root.fg
             fontFamily: root.fontFamily
           }
@@ -423,12 +464,35 @@ Panel {
           text: strings.t("panel.empty", "Nothing saved yet. Arrange your workspaces the way you like them, then press Snapshot all.")
         }
 
-        Column {
+        // Rows scroll when there are more than fit; header and footer stay put.
+        Flickable {
+          id: spacesScroll
           visible: root.view === "spaces"
           width: parent.width
+          height: Math.min(spacesColumn.implicitHeight, root.listMaxHeight)
+          contentHeight: spacesColumn.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          interactive: contentHeight > height
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          // Keep the keyboard cursor's row in view.
+          Connections {
+            target: root
+            function onCursorChanged() {
+              var item = spacesRepeater.itemAt(root.cursor)
+              if (item) root.ensureVisible(spacesScroll, item.y, item.height)
+            }
+          }
+
+        Column {
+          id: spacesColumn
+          width: spacesScroll.width
+
           spacing: Style.space(2)
 
           Repeater {
+            id: spacesRepeater
             model: root.spaces
 
             // A row is a drop target; its tile is dragged by the handle onto
@@ -528,6 +592,7 @@ Panel {
                     cursorShape: drag.active ? Qt.ClosedHandCursor : Qt.OpenHandCursor
                     drag.target: tile
                     drag.axis: Drag.YAxis
+                    preventStealing: true
                     onPositionChanged: function(mouse) { tile.swapOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0 }
                     onReleased: function(mouse) {
                       tile.swapOnly = (mouse.modifiers & Qt.ShiftModifier) !== 0
@@ -657,6 +722,7 @@ Panel {
             }
           }
         }
+        }
 
         // ------------------------------------------------------ history view
 
@@ -664,7 +730,7 @@ Panel {
           id: backButton
           visible: root.view === "history"
           iconText: "󰁍"
-          text: strings.t("history.back", "Spaces")
+          text: strings.t("history.back", "Spacekeeper")
           foreground: root.fg
           fontFamily: root.fontFamily
           fontSize: Style.font.bodySmall
@@ -696,9 +762,30 @@ Panel {
           text: strings.t("history.undoHint", "Restoring saves the current setup first, so you can undo it from this list.")
         }
 
-        Column {
+        Flickable {
+          id: historyScroll
           visible: root.view === "history"
           width: parent.width
+          height: Math.min(historyColumn.implicitHeight, root.historyMaxHeight)
+          contentHeight: historyColumn.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          interactive: contentHeight > height
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+          Connections {
+            target: root
+            function onHCursorChanged() {
+              var item = historyRepeater.itemAt(root.hCursor)
+              if (item) root.ensureVisible(historyScroll, item.y, item.height)
+              else if (root.hCursor < 0) historyScroll.contentY = 0
+            }
+          }
+
+        Column {
+          id: historyColumn
+          width: historyScroll.width
+
           spacing: Style.space(2)
 
           PlainLabel {
@@ -710,6 +797,7 @@ Panel {
           }
 
           Repeater {
+            id: historyRepeater
             model: root.view === "history" ? root.versions : []
 
             Item {
@@ -747,7 +835,7 @@ Panel {
                 anchors.leftMargin: Style.space(8)
                 anchors.top: parent.top
                 anchors.topMargin: Style.space(6)
-                width: Style.space(84)
+                width: timeMetrics.advanceWidth + Style.space(12)
                 opacity: 0.7
                 text: root.whenText(version.modelData.time)
               }
@@ -773,7 +861,7 @@ Panel {
                   elide: Text.ElideRight
                   opacity: 0.55
                   font.pixelSize: Style.font.caption
-                  text: root.spacesLine(version.modelData)
+                  text: root.changesLine(version.modelData)
                 }
               }
 
@@ -807,6 +895,7 @@ Panel {
               }
             }
           }
+        }
         }
 
         PanelSeparator { visible: root.view === "spaces"; foreground: root.fg }

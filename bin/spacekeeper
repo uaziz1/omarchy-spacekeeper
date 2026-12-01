@@ -189,16 +189,52 @@ def backups():
     return sorted((p for p in glob.glob(CONFIG + ".bak.*") if not p.endswith(".tmp")), key=when, reverse=True)
 
 
-def save(cfg, action="Saved"):
+MERGE_SECONDS = 60     # moves/swaps/renames this close together are one version
+MERGE_MAX = 8
+MERGEABLE = {"move", "swap", "rename"}
+
+
+def body(text):
+    """Config text without its comment header, for 'did anything change'."""
+    return "\n".join(l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#"))
+
+
+def parse_iso(t):
+    try:
+        return time.mktime(time.strptime(str(t)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, TypeError):
+        return 0
+
+
+def merged_label(items):
+    if len(items) <= 2:
+        return "; ".join(items)
+    return f"{len(items)} changes: {items[0]} … {items[-1]}"
+
+
+def save(cfg, action="Saved", kind="other"):
     """Write the config without the path ever going missing: the old file is
     copied to a backup, the new one written beside it and swapped in. The
-    backup is labelled with the action that produced it, so the history
-    can say what each version was."""
+    backup is labelled with the action that produced it, so the history can
+    say what each version was. A save that changes nothing writes nothing,
+    and quick runs of moves, swaps and renames share one version.
+    Returns "unchanged", "merged" or "saved"."""
     text = dump(cfg)
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
     h = read_history()
-    backup = None
-    if os.path.exists(CONFIG):
+    exists = os.path.exists(CONFIG)
+    if exists:
+        try:
+            with open(CONFIG) as f:
+                if body(f.read()) == body(text):
+                    return "unchanged"
+        except OSError:
+            pass
+    cur = h["current"]
+    merge = (exists and kind in MERGEABLE and cur.get("kind") in MERGEABLE
+             and len(cur.get("items") or []) < MERGE_MAX
+             and time.time() - parse_iso(cur.get("time")) <= MERGE_SECONDS)
+    if exists and not merge:
         stamp = time.time_ns()
         backup = f"{CONFIG}.bak.{stamp}"
         while os.path.exists(backup):
@@ -206,36 +242,90 @@ def save(cfg, action="Saved"):
             backup = f"{CONFIG}.bak.{stamp}"
         shutil.copy2(CONFIG, backup)
         h["versions"][os.path.basename(backup)] = {
-            "action": h["current"].get("action") or "Earlier version",
-            "time": h["current"].get("time") or iso(os.path.getmtime(CONFIG))}
+            "action": cur.get("action") or "Earlier version",
+            "time": cur.get("time") or iso(os.path.getmtime(CONFIG))}
         for old in backups()[KEEP_BACKUPS:]:
             os.remove(old)
     write_atomic(CONFIG, text)
-    h["current"] = {"action": action, "time": iso(time.time())}
+    items = (cur.get("items") or [cur.get("action")]) + [action] if merge else [action]
+    h["current"] = {"action": merged_label(items), "time": iso(time.time()), "kind": kind, "items": items}
     present = {os.path.basename(p) for p in backups()}
     h["versions"] = {k: v for k, v in h["versions"].items() if k in present}
     write_atomic(history_path(), json.dumps(h, indent=1, ensure_ascii=False) + "\n")
-    return backup
+    return "merged" if merge else "saved"
 
 
 def summary(cfg):
     return [{"name": s["name"], "workspace": s["workspace"], "monitor": s["monitor"]} for s in cfg["spaces"]]
 
 
+def contents(space):
+    """What a space holds, ignoring a group name that just follows the space's name."""
+    groups = [{**g, "name": "" if g["name"] == space["name"] else g["name"]} for g in space["groups"]]
+    return json.dumps([groups, space["pin"], space.get("extra", {})], sort_keys=True, default=str)
+
+
+def changes(now_cfg, ver_cfg):
+    """What restoring ver_cfg would change, compared with now_cfg:
+    [{kind: moved|renamed|added|removed|windows, ...}]."""
+    now = {s["name"]: s for s in now_cfg["spaces"]}
+    ver = {s["name"]: s for s in ver_cfg["spaces"]}
+    added = [n for n in ver if n not in now]
+    removed = [n for n in now if n not in ver]
+    out = []
+    # A space that only changed its name has the same windows in both.
+    for a in list(added):
+        match = next((r for r in removed if contents(now[r]) == contents(ver[a])), None)
+        if match:
+            out.append({"kind": "renamed", "from": match, "to": a})
+            added.remove(a)
+            removed.remove(match)
+            if (now[match]["workspace"], now[match]["monitor"]) != (ver[a]["workspace"], ver[a]["monitor"]):
+                out.append({"kind": "moved", "name": a, "from": now[match]["workspace"], "to": ver[a]["workspace"]})
+    for name, v in ver.items():
+        if name in now:
+            n = now[name]
+            if (n["workspace"], n["monitor"]) != (v["workspace"], v["monitor"]):
+                out.append({"kind": "moved", "name": name, "from": n["workspace"], "to": v["workspace"]})
+            if contents(n) != contents(v):
+                out.append({"kind": "windows", "name": name})
+    out += [{"kind": "added", "name": n, "workspace": ver[n]["workspace"]} for n in added]
+    out += [{"kind": "removed", "name": n} for n in removed]
+    return out
+
+
+def change_text(c):
+    k = c["kind"]
+    if k == "moved":
+        return f"{c['name']} {c['from']}→{c['to']}"
+    if k == "renamed":
+        return f"{c['from']} → {c['to']}"
+    if k == "added":
+        return f"+{c['name']}"
+    if k == "removed":
+        return f"−{c['name']}"
+    return f"{c['name']}: other windows"
+
+
 def history():
-    """Newest first: the config now, then each saved version."""
+    """Newest first: the config now, then each saved version with what
+    restoring it would change."""
     h = read_history()
     out = []
+    now_cfg = load() if os.path.exists(CONFIG) else {"settings": {}, "spaces": []}
     if os.path.exists(CONFIG):
         cur = h["current"]
         out.append({"id": "now", "action": cur.get("action") or "Earlier version",
-                    "time": cur.get("time") or iso(os.path.getmtime(CONFIG)), "spaces": summary(load())})
+                    "time": cur.get("time") or iso(os.path.getmtime(CONFIG)),
+                    "spaces": summary(now_cfg), "changes": []})
     for i, path in enumerate(backups()):
         name = os.path.basename(path)
         meta = h["versions"].get(name, {})
+        ver_cfg = load(path)
         out.append({"id": name.rsplit(".", 1)[-1], "index": i + 1,
                     "action": meta.get("action") or "Earlier version",
-                    "time": meta.get("time") or iso(os.path.getmtime(path)), "spaces": summary(load(path))})
+                    "time": meta.get("time") or iso(os.path.getmtime(path)),
+                    "spaces": summary(ver_cfg), "changes": changes(now_cfg, ver_cfg)})
     return out
 
 
@@ -819,8 +909,8 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
         action = "Saved " + ", ".join(f"workspace {c['workspace']}" for c in created) + " as a space"
     else:
         action = "Snapshot " + ", ".join(x["name"] for x in list(spaces) + created)
-    backup = save(cfg, action)
-    print(f"Saved {CONFIG}" + (f" (previous version: {os.path.basename(backup)})" if backup else ""))
+    result = save(cfg, action, "snapshot")
+    print("Nothing changed since the last save; no new version." if result == "unchanged" else f"Saved {CONFIG}")
     return created
 
 
@@ -843,7 +933,7 @@ def rename(cfg, space, new):
     for g in space["groups"]:
         if g["name"] == old:
             g["name"] = new
-    save(cfg, f"Renamed {old} → {new}")
+    save(cfg, f"Renamed {old} → {new}", "rename")
     print(f"Renamed {old} to {new}")
 
 
@@ -929,7 +1019,7 @@ def swap(cfg, a, b):
     label = lambda sp, slot: sp["name"] if sp else f"workspace {slot}"
     if sa or sb:
         cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
-        save(cfg, f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}")
+        save(cfg, f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}", "swap")
     print(f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}")
 
 
@@ -987,7 +1077,7 @@ def move(cfg, a, b):
     name = sa["name"] if sa else f"workspace {(ida - 1) % 10 + 1}"
     if any(entries[w] for w in order):
         cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
-        save(cfg, f"Moved {name} to {(cur - 1) % 10 + 1}")
+        save(cfg, f"Moved {name} to {(cur - 1) % 10 + 1}", "move")
     print(f"Moved {name} to {(cur - 1) % 10 + 1}; {abs(j - i) - 1} in between shifted along")
 
 
@@ -1036,7 +1126,10 @@ def restore(cfg, vid, arrange=True):
     old = load(path)
     moved = rearrange(cfg, old) if arrange else 0
     what = meta.get("action") or "earlier version"
-    save(old, f"Restored: {what} ({when[11:16] if when[:10] == iso(time.time())[:10] else when.replace('T', ' ')[:16]})")
+    result = save(old, f"Restored: {what} ({when[11:16] if when[:10] == iso(time.time())[:10] else when.replace('T', ' ')[:16]})", "restore")
+    if result == "unchanged":
+        print("That version is the same as now; nothing to restore.")
+        return
     print(f"Restored the version from {when.replace('T', ' ')} ({meta.get('action') or 'earlier version'})"
           + (f"; moved {moved} workspace(s) back" if moved else ""))
 
@@ -1172,7 +1265,9 @@ def main():
             for v in versions:
                 label = "now" if v["id"] == "now" else str(v["index"])
                 names = ", ".join(f"{x['workspace']} {x['name']}" for x in v["spaces"])
-                print(f"{label:>3}  {v['time'].replace('T', ' ')}  {v['action']}\n     {names}")
+                diff = ", ".join(change_text(c) for c in v["changes"]) or ("" if v["id"] == "now" else "same as now")
+                print(f"{label:>3}  {v['time'].replace('T', ' ')}  {v['action']}\n     {names}"
+                      + (f"\n     restoring: {diff}" if diff else ""))
     elif cmd == "restore":
         if len(rest) != 1:
             die("usage: spacekeeper restore <version>  (see 'spacekeeper history')")
