@@ -10,6 +10,9 @@
   spacekeeper swap <space> <space>  trade two workspaces, open windows included
   spacekeeper move <space> <space>  put the first where the second is; the ones
                                     in between shift along (a chain of swaps)
+  spacekeeper history [--json]      saved versions of the config, newest first
+  spacekeeper restore <version>     make a saved version current again (the current one
+                                    is saved first); --keep-windows leaves windows alone
   spacekeeper list                  spaces and how many windows they have open
   spacekeeper status --json         state for the bar widget and panel
   spacekeeper pins --json           pin rules and settings for the service
@@ -50,18 +53,19 @@ SPACE_KEYS = {"name", "workspace", "monitor", "pin", "group"}
 NUMERIC_NAME = re.compile(r"^#?\d+$")
 
 
-def load():
+def load(path=None):
+    path = path or CONFIG
     try:
-        with open(CONFIG, "rb") as f:
+        with open(path, "rb") as f:
             raw = tomllib.load(f)
     except FileNotFoundError:
         return {"settings": {}, "spaces": []}
     except tomllib.TOMLDecodeError as e:
-        die(f"{CONFIG} has a formatting error: {e}")
+        die(f"{path} has a formatting error: {e}")
     spaces = []
     for i, s in enumerate(raw.get("space", [])):
         if "name" not in s or "workspace" not in s:
-            die(f"space #{i + 1} in {CONFIG} needs a name and a workspace")
+            die(f"space #{i + 1} in {path} needs a name and a workspace")
         groups = []
         for g in s.get("group", []):
             groups.append({"name": str(g.get("name", s["name"])), "windows": list(g.get("window", [])),
@@ -142,11 +146,57 @@ def dump(cfg):
     return text
 
 
-def save(cfg):
+def history_path():
+    return CONFIG + ".history.json"
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
+
+
+def read_history():
+    """{"current": {action, time}, "versions": {backup file name: {action, time}}}:
+    what produced the config now, and what produced each saved version."""
+    try:
+        with open(history_path()) as f:
+            h = json.load(f)
+    except (OSError, ValueError):
+        h = {}
+    if not isinstance(h.get("current"), dict):
+        h["current"] = {"action": "Earlier version", "time": None}
+    if not isinstance(h.get("versions"), dict):
+        h["versions"] = {}
+    return h
+
+
+def write_atomic(path, text):
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def backups():
+    """Saved versions, newest first, by the time in their name (nanoseconds;
+    older versions used seconds)."""
+    def when(path):
+        n = path.rsplit(".", 1)[-1]
+        if not n.isdigit():
+            return os.path.getmtime(path) * 1e9
+        return int(n) * (10 ** 9 if len(n) <= 11 else 1)
+    return sorted((p for p in glob.glob(CONFIG + ".bak.*") if not p.endswith(".tmp")), key=when, reverse=True)
+
+
+def save(cfg, action="Saved"):
     """Write the config without the path ever going missing: the old file is
-    copied to a backup, the new one written beside it and swapped in."""
+    copied to a backup, the new one written beside it and swapped in. The
+    backup is labelled with the action that produced it, so the history
+    can say what each version was."""
     text = dump(cfg)
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    h = read_history()
     backup = None
     if os.path.exists(CONFIG):
         stamp = time.time_ns()
@@ -155,17 +205,49 @@ def save(cfg):
             stamp += 1
             backup = f"{CONFIG}.bak.{stamp}"
         shutil.copy2(CONFIG, backup)
-        # Oldest first by the number in the name (older backups used seconds).
-        baks = sorted(glob.glob(CONFIG + ".bak.*"), key=lambda p: os.path.getmtime(p))
-        for old in baks[:-KEEP_BACKUPS]:
+        h["versions"][os.path.basename(backup)] = {
+            "action": h["current"].get("action") or "Earlier version",
+            "time": h["current"].get("time") or iso(os.path.getmtime(CONFIG))}
+        for old in backups()[KEEP_BACKUPS:]:
             os.remove(old)
-    tmp = f"{CONFIG}.tmp.{os.getpid()}"
-    with open(tmp, "w") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, CONFIG)
+    write_atomic(CONFIG, text)
+    h["current"] = {"action": action, "time": iso(time.time())}
+    present = {os.path.basename(p) for p in backups()}
+    h["versions"] = {k: v for k, v in h["versions"].items() if k in present}
+    write_atomic(history_path(), json.dumps(h, indent=1, ensure_ascii=False) + "\n")
     return backup
+
+
+def summary(cfg):
+    return [{"name": s["name"], "workspace": s["workspace"], "monitor": s["monitor"]} for s in cfg["spaces"]]
+
+
+def history():
+    """Newest first: the config now, then each saved version."""
+    h = read_history()
+    out = []
+    if os.path.exists(CONFIG):
+        cur = h["current"]
+        out.append({"id": "now", "action": cur.get("action") or "Earlier version",
+                    "time": cur.get("time") or iso(os.path.getmtime(CONFIG)), "spaces": summary(load())})
+    for i, path in enumerate(backups()):
+        name = os.path.basename(path)
+        meta = h["versions"].get(name, {})
+        out.append({"id": name.rsplit(".", 1)[-1], "index": i + 1,
+                    "action": meta.get("action") or "Earlier version",
+                    "time": meta.get("time") or iso(os.path.getmtime(path)), "spaces": summary(load(path))})
+    return out
+
+
+def version_path(vid):
+    """A saved version by its id (the number in its file name) or by position (1 = newest)."""
+    vid = str(vid)
+    path = f"{CONFIG}.bak.{vid}"
+    if os.path.exists(path):
+        return path
+    if vid.isdigit() and 1 <= int(vid) <= len(backups()):
+        return backups()[int(vid) - 1]
+    die(f"no saved version '{vid}'; see 'spacekeeper history'")
 
 
 # ---------------------------------------------------------------- hyprland
@@ -731,7 +813,13 @@ def snapshot(cfg, spaces, print_only=False, extra_ids=(), every=False):
     if print_only:
         print("\n" + dump(cfg))
         return created
-    backup = save(cfg)
+    if every:
+        action = "Snapshot all"
+    elif created and not spaces:
+        action = "Saved " + ", ".join(f"workspace {c['workspace']}" for c in created) + " as a space"
+    else:
+        action = "Snapshot " + ", ".join(x["name"] for x in list(spaces) + created)
+    backup = save(cfg, action)
     print(f"Saved {CONFIG}" + (f" (previous version: {os.path.basename(backup)})" if backup else ""))
     return created
 
@@ -755,7 +843,7 @@ def rename(cfg, space, new):
     for g in space["groups"]:
         if g["name"] == old:
             g["name"] = new
-    save(cfg)
+    save(cfg, f"Renamed {old} → {new}")
     print(f"Renamed {old} to {new}")
 
 
@@ -838,10 +926,10 @@ def swap(cfg, a, b):
         sa["workspace"] = slot_b
     if sb:
         sb["workspace"] = slot_a
+    label = lambda sp, slot: sp["name"] if sp else f"workspace {slot}"
     if sa or sb:
         cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
-        save(cfg)
-    label = lambda sp, slot: sp["name"] if sp else f"workspace {slot}"
+        save(cfg, f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}")
     print(f"Swapped {label(sa, slot_a)} and {label(sb, slot_b)}")
 
 
@@ -896,11 +984,61 @@ def move(cfg, a, b):
         cur = nxt
     if sa:
         sa["workspace"] = (cur - 1) % 10 + 1
+    name = sa["name"] if sa else f"workspace {(ida - 1) % 10 + 1}"
     if any(entries[w] for w in order):
         cfg["spaces"].sort(key=lambda s: (block_of(s["monitor"]), s["workspace"]))
-        save(cfg)
-    name = sa["name"] if sa else f"workspace {(ida - 1) % 10 + 1}"
+        save(cfg, f"Moved {name} to {(cur - 1) % 10 + 1}")
     print(f"Moved {name} to {(cur - 1) % 10 + 1}; {abs(j - i) - 1} in between shifted along")
+
+
+def rearrange(cur_cfg, new_cfg):
+    """Renumber workspaces so each space's windows sit where new_cfg puts
+    that space. Spaces are matched by name; others are left alone. Each step
+    is a checked trade; on failure the steps done are undone."""
+    cur = {s["name"]: ws_id(s) for s in cur_cfg["spaces"]}
+    want = {s["name"]: ws_id(s) for s in new_cfg["spaces"]}
+    names = [n for n in want if n in cur and cur[n] != want[n] and (cur[n] - 1) // 10 == (want[n] - 1) // 10]
+    pos = dict(cur)
+    at = {v: k for k, v in cur.items()}
+    done, moved = [], 0
+    try:
+        for n in names:
+            p, t = pos[n], want[n]
+            if p == t:
+                continue
+            trade(p, t)
+            done.append((p, t))
+            moved += 1
+            other = at.get(t)
+            at[t], pos[n] = n, t
+            if other:
+                at[p], pos[other] = other, p
+            else:
+                at.pop(p, None)
+    except RenumberError as e:
+        if not e.clean:
+            die(f"{e}. Nothing was restored.")
+        for x, y in reversed(done):
+            try:
+                trade(x, y)
+            except RenumberError:
+                die(f"{e}; undoing the earlier steps failed too, so workspaces may be out of order. Nothing was restored.")
+        die(failed(e) + ". Nothing was restored.")
+    return moved
+
+
+def restore(cfg, vid, arrange=True):
+    """Make a saved version the config again. The config as it is now is saved
+    as a version first, so a restore can itself be undone."""
+    path = version_path(vid)
+    meta = read_history()["versions"].get(os.path.basename(path), {})
+    when = meta.get("time") or iso(os.path.getmtime(path))
+    old = load(path)
+    moved = rearrange(cfg, old) if arrange else 0
+    what = meta.get("action") or "earlier version"
+    save(old, f"Restored: {what} ({when[11:16] if when[:10] == iso(time.time())[:10] else when.replace('T', ' ')[:16]})")
+    print(f"Restored the version from {when.replace('T', ' ')} ({meta.get('action') or 'earlier version'})"
+          + (f"; moved {moved} workspace(s) back" if moved else ""))
 
 
 def resolve(cfg, arg):
@@ -982,7 +1120,7 @@ def main():
         print(__doc__.strip())
         return
     cfg = load()
-    held = lock() if cmd in ("up", "reset", "rename", "swap", "move") or (cmd == "snapshot" and "--print" not in argv) else None
+    held = lock() if cmd in ("up", "reset", "rename", "swap", "move", "restore") or (cmd == "snapshot" and "--print" not in argv) else None
     if cmd == "up" and "--once-per-session" in argv:
         marker = runtime_file("opened-" + os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "session"))
         if os.path.exists(marker) or not cfg["spaces"]:
@@ -1026,6 +1164,19 @@ def main():
         if len(rest) != 2:
             die("usage: spacekeeper move <space> <space or workspace number>")
         move(cfg, resolve(cfg, rest[0]), resolve(cfg, rest[1]))
+    elif cmd == "history":
+        versions = history()
+        if "--json" in argv:
+            print(json.dumps(versions, ensure_ascii=False))
+        else:
+            for v in versions:
+                label = "now" if v["id"] == "now" else str(v["index"])
+                names = ", ".join(f"{x['workspace']} {x['name']}" for x in v["spaces"])
+                print(f"{label:>3}  {v['time'].replace('T', ' ')}  {v['action']}\n     {names}")
+    elif cmd == "restore":
+        if len(rest) != 1:
+            die("usage: spacekeeper restore <version>  (see 'spacekeeper history')")
+        restore(cfg, rest[0], arrange="--keep-windows" not in argv)
     elif cmd == "list":
         for s in status(cfg)["spaces"]:
             if not s["saved"]:
@@ -1043,7 +1194,7 @@ def main():
 
 
 if __name__ == "__main__":
-    mutating = len(sys.argv) > 1 and sys.argv[1] in ("up", "reset", "snapshot", "rename", "swap", "move")
+    mutating = len(sys.argv) > 1 and sys.argv[1] in ("up", "reset", "snapshot", "rename", "swap", "move", "restore")
     try:
         main()
     finally:

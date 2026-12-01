@@ -190,6 +190,9 @@ Item {
     function rename(space: string, name: string): string { return root.run(["rename", space, name], false) }
     function swap(first: string, second: string): string { return root.run(["swap", first, second]) }
     function move(space: string, target: string): string { return root.run(["move", space, target]) }
+    // Restore a saved version (id from `spacekeeper history`); the current one is saved first.
+    function restore(version: string): string { return root.run(["restore", version]) }
+    function restoreKeepWindows(version: string): string { return root.run(["restore", version, "--keep-windows"]) }
     function reloadPins(): string { root.loadPins(); return "ok" }
     function lastResult(): string { return root.lastOutput }
     function pinCount(): int { return root.pins.length }

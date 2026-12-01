@@ -13,6 +13,7 @@ Panel {
   id: root
   moduleName: "io.github.uaziz1.spacekeeper"
   ipcTarget: "spacekeeper.panel"
+  manageIpc: false  // our own handler below adds `history`
 
   readonly property string engine: String(Qt.resolvedUrl("bin/spacekeeper")).replace(/^file:\/\//, "")
   readonly property string configPath: (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/spacekeeper.toml"
@@ -23,6 +24,9 @@ Panel {
   property bool cursorActive: false
   property int editing: -1       // row whose name is being edited
   property real renamedAt: 0     // the Enter that saves a name must not also open the space
+  property string view: "spaces" // "spaces" or "history"
+  property var versions: []      // from `spacekeeper history --json`, newest first
+  property bool putWindowsBack: true
 
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
@@ -39,6 +43,17 @@ Panel {
   readonly property string currentName: {
     for (var i = 0; i < spaces.length; i++) if (spaces[i].saved && spaces[i].id === activeId) return String(spaces[i].name)
     return ""
+  }
+
+  ShellIpc {
+    target: "spacekeeper.panel"
+    function open(): void { root.open() }
+    function close(): void { root.close() }
+    function show(): void { root.open() }
+    function hide(): void { root.close() }
+    function toggle(): void { root.toggle() }
+    // Open the panel on its History view.
+    function history(): void { root.open(); Qt.callLater(root.showHistory) }
   }
 
   // ------------------------------------------------------------- data
@@ -77,12 +92,33 @@ Panel {
     path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/spacekeeper-changed"
     watchChanges: true
     printErrors: false
-    onFileChanged: { reload(); refreshLater.restart() }
+    onFileChanged: { reload(); refreshLater.restart(); if (root.view === "history") root.loadHistory() }
+  }
+
+  function loadHistory() {
+    if (historyProc.running) { historyLater.restart(); return }
+    historyProc.running = true
+  }
+
+  Timer { id: historyLater; interval: 400; onTriggered: root.loadHistory() }
+
+  Process {
+    id: historyProc
+    command: ["python3", root.engine, "history", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          var list = JSON.parse(text)
+          root.versions = list instanceof Array ? list : []
+        } catch (e) {}
+      }
+    }
   }
 
   Component.onCompleted: refresh()
   onOpenedChanged: {
     editing = -1
+    view = "spaces"
     if (opened) { refresh(); cursorActive = false; cursor = Math.max(0, indexOfActive()) }
   }
 
@@ -160,6 +196,30 @@ Panel {
     root.cursor = other
   }
 
+  function showHistory() { root.view = "history"; root.editing = -1; root.loadHistory() }
+  function showSpaces() { root.view = "spaces" }
+
+  function restoreVersion(version) {
+    service([root.putWindowsBack ? "restore" : "restoreKeepWindows", String(version.id)])
+  }
+
+  // "22:15" today, "Nov 29 22:15" before that.
+  function whenText(iso) {
+    var d = new Date(String(iso))
+    if (isNaN(d.getTime())) return String(iso)
+    var locale = Qt.locale(Commons.I18n.formatLocale)
+    var today = new Date()
+    var sameDay = d.toDateString() === today.toDateString()
+    return sameDay ? d.toLocaleTimeString(locale, "HH:mm") : d.toLocaleString(locale, "MMM d HH:mm")
+  }
+
+  function spacesLine(version) {
+    var parts = []
+    var list = version.spaces || []
+    for (var i = 0; i < list.length; i++) parts.push(list[i].workspace + " " + list[i].name)
+    return parts.join(" · ")
+  }
+
   function openAll() { root.close(); service(["upAll"]) }
   function snapshotAll() { service(["snapshotAll"]); refreshLater.restart() }
   function editConfig() { root.close(); Quickshell.execDetached(["omarchy-launch-editor", root.configPath]) }
@@ -221,11 +281,15 @@ Panel {
       // While a name is being typed every key goes to the text field.
       blocked: root.editing >= 0
       reorderable: true
-      onMoveRequested: function(dx, dy) { if (dy !== 0) root.moveCursor(dy) }
-      onReorderRequested: function(dy) { root.swapWithNeighbour(dy) }
+      onMoveRequested: function(dx, dy) { if (dy !== 0 && root.view === "spaces") root.moveCursor(dy) }
+      onReorderRequested: function(dy) { if (root.view === "spaces") root.swapWithNeighbour(dy) }
       onTextKey: function(text, modifiers) { if (text === "r" && root.cursorActive) root.startRename(root.cursor) }
-      onActivateRequested: root.activateCursor()
-      onCloseRequested: if (root.editing >= 0) root.editing = -1; else root.close()
+      onActivateRequested: if (root.view === "spaces") root.activateCursor()
+      onCloseRequested: {
+        if (root.editing >= 0) root.editing = -1
+        else if (root.view === "history") root.showSpaces()
+        else root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
 
       Column {
@@ -236,6 +300,7 @@ Panel {
         spacing: Style.space(10)
 
         Item {
+          visible: root.view === "spaces"
           width: parent.width
           implicitHeight: header.implicitHeight
 
@@ -258,7 +323,7 @@ Panel {
         }
 
         PlainLabel {
-          visible: root.spaces.length === 0
+          visible: root.view === "spaces" && root.spaces.length === 0
           width: parent.width
           wrapMode: Text.Wrap
           opacity: 0.7
@@ -266,6 +331,7 @@ Panel {
         }
 
         Column {
+          visible: root.view === "spaces"
           width: parent.width
           spacing: Style.space(2)
 
@@ -490,13 +556,172 @@ Panel {
           }
         }
 
-        PanelSeparator { foreground: root.fg }
+        // ------------------------------------------------------ history view
+
+        Item {
+          visible: root.view === "history"
+          width: parent.width
+          implicitHeight: Math.max(backButton.implicitHeight, windowsToggle.implicitHeight)
+
+          Button {
+            id: backButton
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "󰁍"
+            text: strings.t("history.back", "Spaces")
+            foreground: root.fg
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            onClicked: root.showSpaces()
+          }
+
+          Row {
+            id: windowsToggle
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(8)
+
+            PlainLabel {
+              anchors.verticalCenter: parent.verticalCenter
+              opacity: 0.8
+              text: strings.t("history.putWindowsBack", "Put windows back")
+            }
+
+            ToggleSwitch {
+              anchors.verticalCenter: parent.verticalCenter
+              checked: root.putWindowsBack
+              foreground: root.fg
+              onToggled: root.putWindowsBack = !root.putWindowsBack
+            }
+          }
+        }
+
+        PlainLabel {
+          visible: root.view === "history"
+          width: parent.width
+          wrapMode: Text.Wrap
+          opacity: 0.55
+          font.pixelSize: Style.font.caption
+          text: root.putWindowsBack
+            ? strings.t("history.hintWindows", "Restoring saves the current setup first, so you can undo it here. Open windows move back to their old workspaces.")
+            : strings.t("history.hint", "Restoring saves the current setup first, so you can undo it here. Open windows stay where they are.")
+        }
+
+        Column {
+          visible: root.view === "history"
+          width: parent.width
+          spacing: Style.space(2)
+
+          PlainLabel {
+            visible: root.versions.length <= 1
+            width: parent.width
+            wrapMode: Text.Wrap
+            opacity: 0.7
+            text: strings.t("history.empty", "No earlier versions yet. Every snapshot, rename, move and swap saves one (the last 10 are kept).")
+          }
+
+          Repeater {
+            model: root.view === "history" ? root.versions : []
+
+            Item {
+              id: version
+              required property var modelData
+              required property int index
+              readonly property bool current: modelData.id === "now"
+              width: parent.width
+              implicitHeight: versionText.implicitHeight + Style.space(12)
+
+              Rectangle {
+                anchors.fill: parent
+                radius: Style.cornerRadius
+                color: version.current ? Style.selectedFillFor(root.fg, Commons.Color.accent)
+                  : versionMouse.containsMouse ? Style.hoverFillFor(root.fg, Commons.Color.accent) : "transparent"
+              }
+
+              MouseArea {
+                id: versionMouse
+                anchors.fill: parent
+                hoverEnabled: true
+
+                PanelToolTip {
+                  visible: versionMouse.containsMouse
+                  text: root.spacesLine(version.modelData)
+                }
+              }
+
+              PlainLabel {
+                id: when
+                anchors.left: parent.left
+                anchors.leftMargin: Style.space(8)
+                anchors.top: parent.top
+                anchors.topMargin: Style.space(6)
+                width: Style.space(84)
+                opacity: 0.7
+                text: root.whenText(version.modelData.time)
+              }
+
+              Column {
+                id: versionText
+                anchors.left: when.right
+                anchors.right: restoreButton.left
+                anchors.rightMargin: Style.space(6)
+                anchors.top: parent.top
+                anchors.topMargin: Style.space(6)
+                spacing: Style.space(2)
+
+                PlainLabel {
+                  width: parent.width
+                  elide: Text.ElideRight
+                  font.pixelSize: Style.font.body
+                  text: version.modelData.action
+                }
+
+                PlainLabel {
+                  width: parent.width
+                  elide: Text.ElideRight
+                  opacity: 0.55
+                  font.pixelSize: Style.font.caption
+                  text: root.spacesLine(version.modelData)
+                }
+              }
+
+              PlainLabel {
+                visible: version.current
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                opacity: 0.6
+                font.pixelSize: Style.font.caption
+                font.italic: true
+                text: strings.t("history.current", "current")
+              }
+
+              Button {
+                id: restoreButton
+                visible: !version.current
+                anchors.right: parent.right
+                anchors.rightMargin: Style.space(4)
+                anchors.verticalCenter: parent.verticalCenter
+                iconText: "󰦛"
+                text: strings.t("history.restore", "Restore")
+                bordered: true
+                foreground: root.fg
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                onClicked: root.restoreVersion(version.modelData)
+              }
+            }
+          }
+        }
+
+        PanelSeparator { visible: root.view === "spaces"; foreground: root.fg }
 
         Row {
           id: footer
+          visible: root.view === "spaces"
           width: parent.width
           spacing: Style.space(6)
-          readonly property real cell: (width - spacing * 2) / 3
+          readonly property real cell: (width - spacing * 3) / 4
 
           Button {
             width: footer.cell
@@ -518,6 +743,17 @@ Panel {
             fontFamily: root.fontFamily
             fontSize: Style.font.bodySmall
             onClicked: root.snapshotAll()
+          }
+          Button {
+            width: footer.cell
+            enabled: root.configExists
+            iconText: "󰋚"
+            text: strings.t("footer.history", "History")
+            bordered: true
+            foreground: root.fg
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            onClicked: root.showHistory()
           }
           Button {
             width: footer.cell

@@ -18,5 +18,13 @@
   "row.name": "Name it and save it as a space",
   "row.namePlaceholder": "Name",
   "row.notSaved": "not saved",
-  "row.save": "Save it as a space"
+  "row.save": "Save it as a space",
+  "history.back": "Spaces",
+  "history.putWindowsBack": "Put windows back",
+  "history.hintWindows": "Restoring saves the current setup first, so you can undo it here. Open windows move back to their old workspaces.",
+  "history.hint": "Restoring saves the current setup first, so you can undo it here. Open windows stay where they are.",
+  "history.empty": "No earlier versions yet. Every snapshot, rename, move and swap saves one (the last 10 are kept).",
+  "history.current": "current",
+  "history.restore": "Restore",
+  "footer.history": "History"
 }

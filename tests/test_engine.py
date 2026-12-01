@@ -209,6 +209,56 @@ class EngineTest(unittest.TestCase):
         self.assertEqual((fake.where("foot"), fake.where("kitty")), ([4], [1]))
         self.assertEqual(self.config()["space"][0]["workspace"], 4)
 
+    # ------------------------------------------------------------ history
+
+    def history(self):
+        code, out, _ = self.run_cli("history", "--json")
+        self.assertEqual(code, 0)
+        return json.loads(out)
+
+    def test_history_describes_each_version(self):
+        self.write(self.space("A", 1, "foot") + self.space("B", 2, "kitty"))
+        self.use(FakeHyprland({1: ["foot"], 2: ["kitty"]}))
+        self.run_cli("rename", "A", "Alpha")
+        self.run_cli("swap", "Alpha", "B")
+        h = self.history()
+        self.assertEqual([v["action"] for v in h], ["Swapped Alpha and B", "Renamed A → Alpha", "Earlier version"])
+        self.assertEqual([x["name"] for x in h[2]["spaces"]], ["A", "B"])
+
+    def test_restore_brings_back_a_version_and_can_be_undone(self):
+        self.write(self.space("A", 1, "foot"))
+        original = self.config()
+        self.use(FakeHyprland({1: ["foot"]}))
+        self.run_cli("rename", "A", "Alpha")
+        code, _, _ = self.run_cli("restore", "1", "--keep-windows")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.config()["space"], original["space"])
+        h = self.history()
+        self.assertTrue(h[0]["action"].startswith("Restored: Earlier version ("), h[0]["action"])
+        self.assertEqual(h[1]["action"], "Renamed A → Alpha")  # the state just before the restore
+        code, _, _ = self.run_cli("restore", "1", "--keep-windows")  # undo the restore
+        self.assertEqual(self.config()["space"][0]["name"], "Alpha")
+
+    def test_restore_puts_windows_back(self):
+        self.write(self.space("A", 1, "foot") + self.space("B", 2, "kitty") + self.space("C", 3, "gimp"))
+        fake = self.use(FakeHyprland({1: ["foot"], 2: ["kitty"], 3: ["gimp"]}))
+        self.run_cli("move", "A", "C")
+        self.assertEqual(fake.where("foot"), [3])
+        code, _, _ = self.run_cli("restore", "1")
+        self.assertEqual(code, 0)
+        self.assertEqual((fake.where("foot"), fake.where("kitty"), fake.where("gimp")), ([1], [2], [3]))
+        self.assertEqual({s["name"]: s["workspace"] for s in self.config()["space"]}, {"A": 1, "B": 2, "C": 3})
+
+    def test_history_keeps_ten_versions(self):
+        self.write(self.space("A", 1, "foot"))
+        self.use(FakeHyprland({1: ["foot"]}))
+        for i in range(14):
+            self.run_cli("rename", "A" if i % 2 == 0 else "Alpha", "Alpha" if i % 2 == 0 else "A")
+        h = self.history()
+        self.assertEqual(len(h), 1 + self.sk.KEEP_BACKUPS)
+        with open(self.sk.CONFIG + ".history.json") as f:
+            self.assertEqual(len(json.load(f)["versions"]), self.sk.KEEP_BACKUPS)
+
     def test_actions_signal_the_panel(self):
         self.write(self.space("A", 1, "foot"))
         self.use(FakeHyprland({1: ["foot"]}))

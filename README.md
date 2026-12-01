@@ -50,6 +50,22 @@ The bar shows the name of the space you are on. In the panel:
 | 󰄀 Snapshot | save what is open on that space now |
 | Open all / Snapshot all / Edit file | as it says; Edit file opens the config in your editor |
 
+### History
+
+Every snapshot, rename, move, swap and restore saves the previous setup as
+a version (the last 10 are kept). **History** in the panel lists them with
+the time and what changed; **Restore** brings one back. Restoring saves the
+current setup first, so you can undo a restore the same way. With **Put
+windows back** on, open windows move back to the workspaces they had in
+that version; off, only the saved setup changes.
+
+```bash
+spacekeeper history                  # the same list in a terminal
+spacekeeper restore 3                # the third newest version
+spacekeeper restore 3 --keep-windows
+omarchy-shell spacekeeper.panel history
+```
+
 Keyboard: ↑/↓ to select, Enter to open, r to rename, Ctrl+↑/↓ to move, Esc to close.
 
 Right-click the bar icon to snapshot everything.
