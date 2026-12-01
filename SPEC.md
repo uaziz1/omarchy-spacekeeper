@@ -45,17 +45,17 @@ open_at_login = false        # open every space when the shell starts
 follow_pinned = true         # launching a pinned app takes you to its space
 
 [[space]]
-name = "CC"
+name = "Work"
 workspace = 3                # slot on the monitor (1-10)
 monitor = ""                 # optional: connector or description; "" = first monitor
 pin = ["slack"]              # window classes (regex) that always open here
 
   [[space.group]]            # one Super+G group; windows become its tabs, in order
-  name = "CC"
+  name = "Work"
 
     [[space.group.window]]
     browser = "brave"        # brave | chromium | chrome | edge | vivaldi
-    profile = "CC"           # profile name as shown in the browser
+    profile = "Work"           # profile name as shown in the browser
     tabs = [
       "https://mail.google.com/",
       "https://calendar.google.com/",

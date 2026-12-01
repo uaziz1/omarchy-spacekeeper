@@ -190,7 +190,7 @@ Item {
   ShellIpc {
     target: "spacekeeper"
 
-    // `omarchy-shell spacekeeper up CC` opens one space; upAll opens every space.
+    // `omarchy-shell spacekeeper up Work` opens one space; upAll opens every space.
     function up(space: string): string { return root.run(["up", space]) }
     function upAll(): string { return root.run(["up"]) }
     function reset(space: string): string { return root.run(["reset", space]) }

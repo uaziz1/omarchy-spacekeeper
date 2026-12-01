@@ -136,21 +136,21 @@ class EngineTest(unittest.TestCase):
     # ------------------------------------------------------------- rename
 
     def test_rename_refuses_numbers_and_duplicates(self):
-        self.write(self.space("CC", 1, "foot") + self.space("Mail", 2, "kitty"))
+        self.write(self.space("Work", 1, "foot") + self.space("Mail", 2, "kitty"))
         self.use(FakeHyprland({1: ["foot"], 2: ["kitty"]}))
-        for bad in ("#2", "3", "cc", "  "):
+        for bad in ("#2", "3", "work", "  "):
             code, _, err = self.run_cli("rename", "Mail", bad)
             self.assertNotEqual(code, 0, bad)
-        self.assertEqual([s["name"] for s in self.config()["space"]], ["CC", "Mail"])
+        self.assertEqual([s["name"] for s in self.config()["space"]], ["Work", "Mail"])
         code, _, _ = self.run_cli("rename", "Mail", "Inbox")
         self.assertEqual(code, 0)
-        self.assertEqual([s["name"] for s in self.config()["space"]], ["CC", "Inbox"])
+        self.assertEqual([s["name"] for s in self.config()["space"]], ["Work", "Inbox"])
 
     def test_renaming_unsaved_workspace_to_taken_name_saves_nothing(self):
-        self.write(self.space("CC", 1, "foot"))
+        self.write(self.space("Work", 1, "foot"))
         before = open(self.sk.CONFIG).read()
         self.use(FakeHyprland({1: ["foot"], 3: ["kitty"]}))
-        code, _, _ = self.run_cli("rename", "#3", "cc")
+        code, _, _ = self.run_cli("rename", "#3", "work")
         self.assertNotEqual(code, 0)
         self.assertEqual(open(self.sk.CONFIG).read(), before)
 

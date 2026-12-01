@@ -57,7 +57,7 @@ a version (the last 10 are kept). Moves, swaps and renames made within a
 minute of each other count as one version, and a snapshot that changes
 nothing doesn't use one up. **History** in the panel lists the versions
 with the time, what produced each one and what restoring it would change
-("Restoring: CC 4→3 · +Notes"); **Restore** (press twice) brings one back. Restoring saves the
+("Restoring: Work 4→3 · +Notes"); **Restore** (press twice) brings one back. Restoring saves the
 current setup first, so you can undo a restore the same way. With **Move
 open windows too** on, open windows move back to the workspaces they had in
 that version; off, only the saved setup changes.
@@ -94,13 +94,13 @@ window's class with `hyprctl activewindow`.
 
 ```bash
 omarchy-shell spacekeeper upAll              # open every space
-omarchy-shell spacekeeper up CC              # open one space (name or number)
-omarchy-shell spacekeeper reset CC
-omarchy-shell spacekeeper snapshot CC
+omarchy-shell spacekeeper up Work              # open one space (name or number)
+omarchy-shell spacekeeper reset Work
+omarchy-shell spacekeeper snapshot Work
 omarchy-shell spacekeeper snapshotAll
-omarchy-shell spacekeeper rename CC "Client work"
-omarchy-shell spacekeeper move CC 1            # CC to 1, the others shift along
-omarchy-shell spacekeeper swap CC Personal     # trade just the two (a bare number works too)
+omarchy-shell spacekeeper rename Work "Client work"
+omarchy-shell spacekeeper move Work 1            # Work to 1, the others shift along
+omarchy-shell spacekeeper swap Work Personal     # trade just the two (a bare number works too)
 omarchy-shell spacekeeper.panel toggle       # the panel, e.g. for a key binding
 ```
 
