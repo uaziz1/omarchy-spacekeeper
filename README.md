@@ -102,7 +102,9 @@ Omarchy menu entries, in `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
 
 `~/.config/omarchy/spacekeeper.toml`. Snapshot writes it (keeping the last
 ten versions as `spacekeeper.toml.bak.<time>`), and it is plain TOML if you
-want to tidy it by hand:
+want to tidy it by hand. Snapshot and the panel's rename, move and swap
+rewrite the file: your settings and any extra keys are kept, comments are
+not.
 
 ```toml
 [settings]
@@ -179,6 +181,12 @@ window groups, and pinning.
 - Split sizes aren't saved; the workspace's layout arranges the groups.
 - Links clicked in other apps open in your default browser profile, which
   may be on another workspace.
+
+## Development
+
+```bash
+python3 -m unittest discover tests     # engine tests against a fake Hyprland
+```
 
 ## Remove
 

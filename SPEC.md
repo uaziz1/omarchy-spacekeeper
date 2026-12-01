@@ -24,7 +24,7 @@ Id `io.github.uaziz1.spacekeeper`, MIT, public on the Omarchy plugin marketplace
 | Engine | `bin/spacekeeper` (Python 3, standard library only) | `up`, `reset`, `snapshot`, `list`, `status --json`. Does all window work through `hyprctl`. |
 | Service | `service` (`Service.qml`) | Runs the engine, watches Hyprland for new windows and moves pinned ones, optional open-at-login, IPC target `spacekeeper`. |
 | Bar widget | `bar-widget` (`BarWidget.qml`) | Shows the current workspace's name (or all of them); click opens the panel. Separate from Omarchy's workspaces widget, which stays. |
-| Panel | from the bar widget | List of spaces plus unsaved workspaces that have windows; open / rename / reset / snapshot each; drag ↕ (or Ctrl+↑/↓) to swap two workspaces; snapshot all, open all, edit config. |
+| Panel | from the bar widget | List of spaces plus unsaved workspaces that have windows; open / rename / reset / snapshot each; drag 󰆾 onto another row to move a space there (the rows in between shift along), Shift+drag to swap just the two, Ctrl+↑/↓ to move by one; snapshot all, open all, edit config. |
 | Menu | user extension snippet | Omarchy menu → Spacekeeper entries (README gives the snippet; not written by the plugin). |
 
 Python is always present on Omarchy (uwsm depends on it). No other
@@ -106,7 +106,7 @@ pin = ["slack"]              # window classes (regex) that always open here
 
 ## IPC and CLI
 
-`omarchy-shell spacekeeper up <name> | upAll | reset <name> | snapshot <name> | snapshotAll | rename <name> <new> | swap <a> <b>`; panel: `omarchy-shell spacekeeper.panel toggle`
+`omarchy-shell spacekeeper up <name> | upAll | reset <name> | snapshot <name> | snapshotAll | rename <name> <new> | swap <a> <b> | move <a> <b>`; panel: `omarchy-shell spacekeeper.panel toggle`
 
 The engine also runs directly:
 `~/.config/omarchy/plugins/io.github.uaziz1.spacekeeper/bin/spacekeeper …`;
@@ -126,6 +126,16 @@ Brave, Chromium, Google Chrome, Microsoft Edge, Vivaldi. Firefox later.
 - Never edits `~/.config/hypr/`, `shell.json` (except the bar placement the
   user does with `omarchy plugin enable`) or browser files; browser session
   files are only read.
+
+## Robustness
+
+- Saves are atomic: the old config is copied to a backup (nanosecond name, last 10 kept), the new one written beside it and renamed over, so the path never disappears.
+- Panel actions rewrite the file from parsed data: unknown keys are kept, comments are not (the file header says so).
+- Every workspace renumber is checked against `hyprctl workspaces`; a failed swap/move undoes the steps already done and saves nothing, and says so if undoing failed too.
+- Names that look like workspace numbers (`3`, `#2`) are refused; names are checked before anything is saved.
+- The engine touches `$XDG_RUNTIME_DIR/spacekeeper-changed` after every action; the panel watches it.
+- The service reports a run only after it has exited and both output streams finished, and always reports failures.
+- Engine tests (fake Hyprland): `python3 -m unittest discover tests`.
 
 ## Not in v0.1
 

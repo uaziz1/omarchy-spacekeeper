@@ -71,6 +71,15 @@ Panel {
     onFileChanged: { reload(); root.refresh() }
   }
 
+  // The engine touches this after every action, saved or not (a swap of
+  // unsaved workspaces changes Hyprland but not the config).
+  FileView {
+    path: (Quickshell.env("XDG_RUNTIME_DIR") || "/tmp") + "/spacekeeper-changed"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: { reload(); refreshLater.restart() }
+  }
+
   Component.onCompleted: refresh()
   onOpenedChanged: {
     editing = -1
@@ -134,12 +143,20 @@ Panel {
     service(["swap", keyOf(dragged), keyOf(target)])
   }
 
-  // Ctrl+Up/Down: swap the selected row with the one above or below.
+  // Ctrl+Up/Down: swap the selected row with the one above or below, on the
+  // same monitor. The list is updated at once, so pressing again before the
+  // engine reports back acts on the right rows.
   function swapWithNeighbour(dy) {
     if (!root.cursorActive) { root.cursorActive = true; return }
     var other = root.cursor + dy
     if (other < 0 || other >= root.spaces.length) return
-    root.swapSpaces(root.spaces[root.cursor], root.spaces[other])
+    var a = root.spaces[root.cursor], b = root.spaces[other]
+    if (Math.floor((a.id - 1) / 10) !== Math.floor((b.id - 1) / 10)) return
+    root.swapSpaces(a, b)
+    var list = root.spaces.slice()
+    list[other] = Object.assign({}, a, { id: b.id, workspace: b.workspace })
+    list[root.cursor] = Object.assign({}, b, { id: a.id, workspace: a.workspace })
+    root.spaces = list
     root.cursor = other
   }
 

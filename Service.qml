@@ -114,30 +114,68 @@ Item {
     if (root.queue.length === 0) return
     var job = root.queue[0]
     root.queue = root.queue.slice(1)
+    runProc.begin()
     runProc.notify = job.notify
     runProc.args = job.args
     runProc.command = ["python3", root.engine].concat(job.args)
     runProc.running = true
   }
 
+  // A run is reported once it has exited AND both output streams have
+  // finished: Quickshell gives no order between them.
   Process {
     id: runProc
     property bool notify: true
     property var args: []
-    stdout: StdioCollector { id: runOut; waitForEnd: true }
-    stderr: StdioCollector { id: runErr; waitForEnd: true }
-    onExited: function(exitCode) {
-      var out = String(runOut.text || "").trim()
-      var err = String(runErr.text || "").trim()
-      root.lastOutput = (out + (err ? "\n" + err : "")).trim()
-      if (runProc.notify && root.lastOutput !== "") {
-        var lines = root.lastOutput.split("\n")
-        var summary = lines.filter(function(l) { return l.indexOf("  ") !== 0 }).slice(0, 6).join("\n")
-        Quickshell.execDetached(["omarchy-notification-send", "-g", "󱂬",
-          exitCode === 0 ? "Spacekeeper" : "Spacekeeper: something went wrong", summary || lines[0]])
-      }
-      Qt.callLater(root.next)
+    property int exitCode: -1
+    property bool exited: false
+    property bool outDone: false
+    property bool errDone: false
+    property string outText: ""
+    property string errText: ""
+
+    function begin() {
+      exited = false; outDone = false; errDone = false
+      outText = ""; errText = ""; exitCode = -1
     }
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: { runProc.outText = String(text || ""); runProc.outDone = true; root.finishRun() }
+    }
+    stderr: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: { runProc.errText = String(text || ""); runProc.errDone = true; root.finishRun() }
+    }
+    onExited: function(code) { runProc.exitCode = code; runProc.exited = true; root.finishRun() }
+  }
+
+  // Safety net: a stream that never reports finishing doesn't stall the queue.
+  Timer {
+    id: runWatchdog
+    interval: 3000
+    onTriggered: if (runProc.exited) { runProc.outDone = true; runProc.errDone = true; root.finishRun() }
+  }
+
+  function finishRun() {
+    if (runProc.exited && !(runProc.outDone && runProc.errDone)) { runWatchdog.restart(); return }
+    if (!runProc.exited || !runProc.outDone || !runProc.errDone) return
+    runWatchdog.stop()
+    runProc.exited = false  // report once
+    var out = runProc.outText.trim()
+    var err = runProc.errText.trim()
+    root.lastOutput = (out + (err ? "\n" + err : "")).trim()
+    // Failures are always reported; quiet runs (rename) only stay quiet on success.
+    var failed = runProc.exitCode !== 0
+    if ((runProc.notify || failed) && root.lastOutput !== "") {
+      var lines = root.lastOutput.split("\n")
+      var summary = failed
+        ? (err || lines[lines.length - 1]).replace(/^spacekeeper: /, "")
+        : lines.filter(function(l) { return l.indexOf("  ") !== 0 }).slice(0, 6).join("\n")
+      Quickshell.execDetached(["omarchy-notification-send", "-g", "󰕰",
+        failed ? "Spacekeeper: couldn't do that" : "Spacekeeper", summary || lines[0]])
+    }
+    Qt.callLater(root.next)
   }
 
   ShellIpc {
