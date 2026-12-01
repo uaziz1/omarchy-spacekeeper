@@ -861,10 +861,48 @@ def space_windows(space, wid, cl=None):
             if c["workspace"]["id"] == wid and any(re.search(p, c["class"]) for p in pats)]
 
 
+POLICY_DIRS = {
+    "brave":    ["/etc/brave/policies/managed"],
+    "chromium": ["/etc/chromium/policies/managed", "/etc/chromium-browser/policies/managed"],
+    "chrome":   ["/etc/opt/chrome/policies/managed"],
+    "edge":     ["/etc/opt/edge/policies/managed"],
+    "vivaldi":  ["/etc/vivaldi/policies/managed", "/etc/opt/vivaldi/policies/managed"],
+}
+
+
+def browser_policy_dirs(bname):
+    return POLICY_DIRS.get(str(bname).lower(), [])
+
+
+def managed_restore_on_startup(bname):
+    """Read RestoreOnStartup from Chromium-family managed policy JSON files,
+    or None if no managed policy sets it."""
+    val = None
+    for d in browser_policy_dirs(bname):
+        if not os.path.isdir(d):
+            continue
+        try:
+            files = sorted(f for f in os.listdir(d) if f.endswith(".json"))
+        except OSError:
+            continue
+        for fname in files:
+            try:
+                with open(os.path.join(d, fname), encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and isinstance(data.get("RestoreOnStartup"), int) and not isinstance(data.get("RestoreOnStartup"), bool):
+                val = data["RestoreOnStartup"]
+    return val
+
+
 def browser_restores_on_startup(bname, b, profile_dir):
     """True when a cold start of this profile will likely auto-restore its last
     session alongside --new-window URLs (e.g. Brave's default 'Continue where
     you left off' after a clean exit). Read-only."""
+    policy_mode = managed_restore_on_startup(bname)
+    if policy_mode is not None and policy_mode != 1:
+        return False
     try:
         with open(os.path.join(b["dir"], profile_dir, "Preferences")) as f:
             pref = json.load(f)
@@ -872,8 +910,11 @@ def browser_restores_on_startup(bname, b, profile_dir):
         return False
     if pref.get("profile", {}).get("exit_type") not in ("Normal", "SessionEnded"):
         return False
-    mode = pref.get("session", {}).get("restore_on_startup")
-    restores = (mode == 1) or (mode is None and bname == "brave")
+    if policy_mode == 1:
+        restores = True
+    else:
+        mode = pref.get("session", {}).get("restore_on_startup")
+        restores = (mode == 1) or (mode is None and bname == "brave")
     return restores and bool(session_windows(b, profile_dir))
 
 

@@ -73,6 +73,7 @@ class EngineTest(unittest.TestCase):
         self.sk = load_engine()
         self.sk.CONFIG = os.path.join(self.tmp.name, "spacekeeper.toml")
         self.sk.BROWSERS = {}
+        self.sk.browser_policy_dirs = lambda bname: []
         self.sk.blocks = lambda: [(0, "eDP-1", "Laptop")]
         self.sk.time.sleep = lambda s: None
 
@@ -1340,6 +1341,32 @@ class EngineTest(unittest.TestCase):
         gimp = next(c for c in live if c["class"] == "gimp")
         self.assertEqual(gimp["grouped"], [], "Group 2's sole window must be ejected out of Group 1")
         self.assertTrue(any("out_of_group = true" in d for d in dispatched))
+
+    def test_browser_restores_on_startup_respects_managed_policy(self):
+        bdir = os.path.join(self.tmp.name, "Brave")
+        pdir = os.path.join(bdir, "Default")
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "Preferences"), "w") as f:
+            json.dump({"profile": {"exit_type": "Normal"}, "session": {"restore_on_startup": 1}}, f)
+        self.sk.session_windows = lambda b, d: [{"tabs": ["https://a.test/"], "titles": ["A"], "active": "A"}]
+        b = {"dir": bdir}
+        # Without managed policy, Preferences restore_on_startup=1 warns.
+        self.assertTrue(self.sk.browser_restores_on_startup("brave", b, "Default"))
+
+        # Managed policy RestoreOnStartup=5 overrides Preferences -> no false warning.
+        pol_dir = os.path.join(self.tmp.name, "policies")
+        os.makedirs(pol_dir, exist_ok=True)
+        with open(os.path.join(pol_dir, "user.json"), "w") as f:
+            json.dump({"RestoreOnStartup": 5}, f)
+        self.sk.browser_policy_dirs = lambda bname: [pol_dir] if bname == "brave" else []
+        self.assertFalse(self.sk.browser_restores_on_startup("brave", b, "Default"))
+
+        # Managed policy RestoreOnStartup=1 overrides Preferences restore_on_startup=5 -> warns.
+        with open(os.path.join(pdir, "Preferences"), "w") as f:
+            json.dump({"profile": {"exit_type": "Normal"}, "session": {"restore_on_startup": 5}}, f)
+        with open(os.path.join(pol_dir, "user.json"), "w") as f:
+            json.dump({"RestoreOnStartup": 1}, f)
+        self.assertTrue(self.sk.browser_restores_on_startup("brave", b, "Default"))
 
 
 if __name__ == "__main__":
