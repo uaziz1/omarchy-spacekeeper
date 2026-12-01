@@ -650,11 +650,12 @@ def session_windows(b, profile_dir):
         if not ts:
             continue
         items = [t["navs"].get(t["sel"], list(t["navs"].values())[-1]) for t in ts]
-        active = items[min(max(w["active"], 0), len(items) - 1)][1]
+        active_url, active = items[min(max(w["active"], 0), len(items) - 1)]
         real = [(u, t) for u, t in items if not re.match(r"^(chrome|brave|edge|vivaldi)://newtab", u)]
         out.append({"tabs": [u for u, _ in real],
                     "titles": [t for _, t in real] if real else [t for _, t in items],
-                    "active": active})
+                    "active": active,
+                    "active_url": active_url})
     return out
 
 
@@ -695,6 +696,81 @@ def _url_match(want, tabs):
         if w_clean in u_clean:
             return True
     return False
+
+
+GENERIC_SEGMENTS = {
+    "home", "inbox", "new tab", "login", "log in", "sign in", "signin", "signup",
+    "sign up", "dashboard", "dashboards", "settings", "search", "profile", "account",
+    "overview", "index", "main", "start", "untitled", "loading", "error", "page",
+    "docs", "documentation", "help", "support", "admin", "portal", "app", "web",
+}
+GENERIC_HOST_LABELS = {
+    "www", "app", "web", "m", "mobile", "portal", "my", "cloud", "internal",
+    "com", "co", "org", "net", "io", "dev", "ai", "edu", "gov", "local", "localhost",
+}
+
+
+def _title_segments(title):
+    """Split a page title like 'CC Overview - Dashboards - Grafana' into normalized segments."""
+    parts = re.split(r"\s+(?:-|–|—|\||·|::)\s+|:\s+", title or "")
+    return [n for p in parts if (n := _norm(p))]
+
+
+def _url_host_labels(url):
+    try:
+        host = (urllib.parse.urlparse(str(url)).hostname or "").lower()
+    except ValueError:
+        return set()
+    return {lbl for lbl in host.split(".") if len(lbl) >= 3 and lbl not in GENERIC_HOST_LABELS}
+
+
+def _url_path_tokens(url):
+    try:
+        path = (urllib.parse.urlparse(str(url)).path or "").lower()
+    except ValueError:
+        return set()
+    return {tok for tok in re.findall(r"[a-z]{3,}", path) if tok not in GENERIC_SEGMENTS}
+
+
+def _spa_match_score(want, sw):
+    """Score a dynamic-title SPA window against a session candidate whose SNSS
+    title is still the app shell (e.g. 'Grafana'), empty, or a sibling route."""
+    if _generic_title(want):
+        return 0.0
+    ea, eb = _emails(want), _emails(sw.get("active", ""))
+    if ea and eb and ea.isdisjoint(eb):
+        return 0.0
+    w_segs = _title_segments(want)
+    w_sig = [s for s in w_segs if len(s) >= 4 and s not in GENERIC_SEGMENTS]
+    if not w_sig:
+        return 0.0
+    w_sig_set = set(w_sig)
+    score = 0.0
+
+    a_segs = [s for s in _title_segments(sw.get("active", "")) if len(s) >= 4 and s not in GENERIC_SEGMENTS]
+    shared_title = w_sig_set & set(a_segs)
+    if shared_title:
+        if w_segs and a_segs and w_segs[-1] == a_segs[-1] and w_segs[-1] in shared_title:
+            score += 2.0
+        else:
+            score += 1.5
+
+    active_url = sw.get("active_url") or (sw["tabs"][0] if sw.get("tabs") else "")
+    if w_sig_set & _url_host_labels(active_url):
+        score += 1.5
+    elif not score:
+        for u in sw.get("tabs", []):
+            if w_sig_set & _url_host_labels(u):
+                score += 1.0
+                break
+
+    if score > 0:
+        w_toks = {t for t in re.findall(r"[a-z]{3,}", _norm(want)) if t not in GENERIC_SEGMENTS}
+        overlap = len(w_toks & _url_path_tokens(active_url))
+        if overlap:
+            score += min(0.4, 0.1 * overlap)
+        score += 0.05 * _title_ratio(sw.get("active", ""), want)
+    return score
 
 
 def repeated_tabs(tabs):
@@ -820,6 +896,38 @@ def match_browser_windows(hypr_wins, candidates):
             if i not in used and i not in ambiguous_cands and BROWSERS[bname]["class"] == c["class"] and _url_match(want, sw.get("tabs", [])):
                 url_pairs.append((1.0, c["address"], i))
     assign(url_pairs)
+
+    # Tier 6: dynamic-title SPA fallback (e.g. Grafana sets document.title after
+    # SNSS recorded the app shell title or empty title). Assign only unambiguous best pairs.
+    spa_scores = {}
+    for c in hypr_wins:
+        if c["address"] in out or c["address"] in ambiguous_wins:
+            continue
+        want = strip_suffix(c["title"])
+        for i, (bname, _, sw) in enumerate(candidates):
+            if i in used or i in ambiguous_cands or BROWSERS[bname]["class"] != c["class"]:
+                continue
+            s = _spa_match_score(want, sw)
+            if s >= 1.0:
+                spa_scores[(c["address"], i)] = s
+    while spa_scores:
+        best_s = max(spa_scores.values())
+        best_pairs = [k for k, v in spa_scores.items() if v == best_s]
+        win_counts, cand_counts = {}, {}
+        for addr, idx in best_pairs:
+            win_counts[addr] = win_counts.get(addr, 0) + 1
+            cand_counts[idx] = cand_counts.get(idx, 0) + 1
+        assigned_any = False
+        for addr, idx in best_pairs:
+            if win_counts[addr] == 1 and cand_counts[idx] == 1 and addr not in out and idx not in used:
+                used.add(idx)
+                out[addr] = candidates[idx]
+                assigned_any = True
+        drop_wins = {addr for addr, n in win_counts.items() if n > 1} | set(out)
+        drop_cands = {idx for idx, n in cand_counts.items() if n > 1} | used
+        spa_scores = {k: v for k, v in spa_scores.items() if k[0] not in drop_wins and k[1] not in drop_cands}
+        if not assigned_any and not (drop_wins or drop_cands):
+            break
 
     return out
 

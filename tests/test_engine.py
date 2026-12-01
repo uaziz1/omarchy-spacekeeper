@@ -1368,6 +1368,58 @@ class EngineTest(unittest.TestCase):
             json.dump({"RestoreOnStartup": 1}, f)
         self.assertTrue(self.sk.browser_restores_on_startup("brave", b, "Default"))
 
+    def test_browser_match_handles_dynamic_spa_titles_like_grafana(self):
+        self.sk.BROWSERS = {"brave": {"bins": [], "dir": "", "class": "brave-browser", "webapp": "brave"}}
+        # Case 1: SNSS still has initial app shell title 'Grafana' while window shows full dashboard title.
+        sw_shell = {
+            "tabs": ["https://grafana.example.co/d/default-home-dashboard/home?refresh=1m"],
+            "titles": ["Grafana"],
+            "active": "Grafana",
+            "active_url": "https://grafana.example.co/d/default-home-dashboard/home?refresh=1m",
+        }
+        win = [{"address": "0x1", "class": "brave-browser", "title": "Overview - Dashboards - Grafana - Brave"}]
+        m = self.sk.match_browser_windows(win, [("brave", "Work", sw_shell)])
+        self.assertIn("0x1", m)
+        self.assertEqual(m["0x1"][2]["tabs"], sw_shell["tabs"])
+
+        # Case 2: SNSS has empty title (before JS updated document.title) -> host label matches.
+        sw_empty = {
+            "tabs": ["https://grafana.example.co/d/default-home-dashboard/home?refresh=1m"],
+            "titles": [""],
+            "active": "",
+            "active_url": "https://grafana.example.co/d/default-home-dashboard/home?refresh=1m",
+        }
+        m2 = self.sk.match_browser_windows(win, [("brave", "Work", sw_empty)])
+        self.assertIn("0x1", m2)
+
+        # Case 3: Ambiguity guard — two identical-scoring Grafana windows competing for 1 candidate must not guess.
+        two_wins = [
+            {"address": "0x1", "class": "brave-browser", "title": "CPU - Dashboards - Grafana - Brave"},
+            {"address": "0x2", "class": "brave-browser", "title": "RAM - Dashboards - Grafana - Brave"},
+        ]
+        self.assertEqual(self.sk.match_browser_windows(two_wins, [("brave", "Work", sw_empty)]), {})
+
+        # Case 4: Two distinct dashboards disambiguated by URL path tokens.
+        sw_a = {
+            "tabs": ["https://grafana.example.co/d/billing-metrics/billing"],
+            "titles": ["Grafana"],
+            "active": "Grafana",
+            "active_url": "https://grafana.example.co/d/billing-metrics/billing",
+        }
+        sw_b = {
+            "tabs": ["https://grafana.example.co/d/alerts-feed/alerts"],
+            "titles": ["Grafana"],
+            "active": "Grafana",
+            "active_url": "https://grafana.example.co/d/alerts-feed/alerts",
+        }
+        wins_ab = [
+            {"address": "0x1", "class": "brave-browser", "title": "Alerts - Dashboards - Grafana - Brave"},
+            {"address": "0x2", "class": "brave-browser", "title": "Billing - Dashboards - Grafana - Brave"},
+        ]
+        m4 = self.sk.match_browser_windows(wins_ab, [("brave", "Work", sw_a), ("brave", "Work", sw_b)])
+        self.assertEqual(m4["0x1"][2]["tabs"], sw_b["tabs"])
+        self.assertEqual(m4["0x2"][2]["tabs"], sw_a["tabs"])
+
 
 if __name__ == "__main__":
     unittest.main()
