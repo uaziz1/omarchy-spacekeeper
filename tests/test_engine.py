@@ -1468,6 +1468,120 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len(self.history()), before_n + 1)
         self.assertEqual(self.history()[0]["event"], {"kind": "saveNew", "names": ["Comms"]})
 
+    def test_up_stops_after_grace_when_launcher_exits_cleanly_without_window(self):
+        self.sk.desktop_dirs = lambda: []
+        self.sk.WAIT = 20
+        self.sk.EXIT_GRACE = 2.0
+        self.sk.POLL = 0.2
+        self.write(
+            "[[space]]\nname = 'Bad'\nworkspace = 9\n\n  [[space.group]]\n  name = 'Bad'\n\n"
+            "    [[space.group.window]]\n    app = 'true'\n    class = '^nothing$'\n    new = true\n"
+        )
+        now = [100.0]
+
+        def fake_time():
+            return now[0]
+
+        def fake_sleep(s):
+            now[0] += s
+
+        class ExitedProc:
+            pid = -1
+            def poll(self):
+                return 0
+
+        self.sk.time.time = fake_time
+        self.sk.time.sleep = fake_sleep
+        self.sk.launch = lambda cmd, cwd=None: self.sk.Launch(proc=ExitedProc())
+        self._use_clients([])
+
+        code, out, _ = self.run_cli("up", "Bad")
+        self.assertEqual(code, 0)
+        self.assertIn("exited without opening a window", out)
+        elapsed = now[0] - 100.0
+        self.assertGreaterEqual(elapsed, self.sk.EXIT_GRACE)
+        self.assertLess(elapsed, 5.0, "clean exit without window must not wait full WAIT (20s)")
+
+    def test_up_handoff_within_grace_and_live_process_past_grace_both_succeed(self):
+        self.sk.desktop_dirs = lambda: []
+        self.sk.WAIT = 20
+        self.sk.EXIT_GRACE = 2.0
+        self.sk.POLL = 0.25
+
+        # Case 1: launcher exits 0 immediately, daemon opens window 0.75s later (within grace).
+        self.write(
+            "[[space]]\nname = 'Handoff'\nworkspace = 1\n\n  [[space.group]]\n  name = 'Handoff'\n\n"
+            "    [[space.group.window]]\n    app = 'sweeflow launch com.example.App'\n    class = '^sweeflow-app$'\n"
+        )
+        now = [200.0]
+        live = []
+
+        class ExitedProc:
+            pid = -1
+            def poll(self):
+                return 0
+
+        def fake_sleep(s):
+            now[0] += s
+            if now[0] - 200.0 >= 0.75 and not live:
+                live.append(self._client("0x1", "sweeflow-app", wid=1))
+
+        self.sk.time.time = lambda: now[0]
+        self.sk.time.sleep = fake_sleep
+        self.sk.launch = lambda cmd, cwd=None: self.sk.Launch(proc=ExitedProc())
+        self.sk.hypr = lambda *a: json.dumps(live) if a[:1] == ("clients",) else "[]"
+        self.sk.dispatch = lambda expr: None
+
+        code, out, _ = self.run_cli("up", "Handoff")
+        self.assertEqual(code, 0)
+        self.assertIn("+ sweeflow launch com.example.App", out)
+
+        # Case 2: slow app stays alive past EXIT_GRACE (opens at 4.0s) -> keeps full WAIT.
+        self.write(
+            "[[space]]\nname = 'Slow'\nworkspace = 2\n\n  [[space.group]]\n  name = 'Slow'\n\n"
+            "    [[space.group.window]]\n    app = 'slowapp'\n    class = '^SlowApp$'\n"
+        )
+        now[0] = 300.0
+        live.clear()
+
+        class AliveProc:
+            pid = -1
+            def poll(self):
+                return None
+
+        def fake_sleep_slow(s):
+            now[0] += s
+            if now[0] - 300.0 >= 4.0 and not live:
+                live.append(self._client("0x2", "SlowApp", wid=2))
+
+        self.sk.time.sleep = fake_sleep_slow
+        self.sk.launch = lambda cmd, cwd=None: self.sk.Launch(proc=AliveProc())
+
+        code, out, _ = self.run_cli("up", "Slow")
+        self.assertEqual(code, 0)
+        self.assertIn("+ slowapp", out)
+        self.assertGreaterEqual(now[0] - 300.0, 4.0)
+
+    def test_up_real_true_command_stops_after_exit_grace(self):
+        time.sleep = _REAL_SLEEP
+        self.sk.WAIT = 20
+        self.sk.EXIT_GRACE = 0.25
+        self.sk.POLL = 0.05
+        self.sk.desktop_dirs = lambda: []
+        orig_which = self.sk.shutil_which
+        self.sk.shutil_which = lambda name: None if name == "uwsm-app" else orig_which(name)
+        self.write(
+            "[[space]]\nname = 'Bad'\nworkspace = 9\n\n  [[space.group]]\n  name = 'Bad'\n\n"
+            "    [[space.group.window]]\n    app = 'true'\n    class = '^nothing$'\n    new = true\n"
+        )
+        self._use_clients([])
+        t0 = _REAL_MONOTONIC()
+        code, out, _ = self.run_cli("up", "Bad")
+        elapsed = _REAL_MONOTONIC() - t0
+        self.assertEqual(code, 0)
+        self.assertIn("exited without opening a window", out)
+        self.assertLess(elapsed, 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

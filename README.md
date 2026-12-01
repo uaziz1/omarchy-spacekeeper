@@ -183,8 +183,10 @@ were dropped (and History lets you bring them back).
 - **Opening a space**: Spacekeeper goes to the workspace, starts windows
   (non-conflicting apps in a group launch together and group in the config's
   order; a cold-started browser settles before the next window of the same
-  browser starts). Commands that fail immediately report the error right away
-  instead of waiting for a timeout. A space with any of its windows already
+  browser starts). Commands that fail immediately report the error right away,
+  and commands that exit without opening a window stop waiting after a short
+  grace period instead of waiting the full timeout. A space with any of its
+  windows already
   open is left alone, and an app that is already running elsewhere is moved
   there rather than started twice (unless `new = true`).
 - **Saving apps**: Spacekeeper resolves relaunch commands in order of trust —

@@ -75,8 +75,10 @@ pin = ["slack"]              # window classes (regex) that always open here
   group in parallel waves while keeping same-class and same-browser launches
   sequential), and group them (first window toggles a group, later ones join
   it) in file order. Launch failures (missing commands or non-zero exit) stop
-  waiting immediately and print the error instead of waiting the full timeout;
-  per-window and total elapsed times are printed. After cold-starting a
+  waiting immediately and print the error; commands whose process tree and
+  systemd scope exit cleanly without opening a window stop after a short grace
+  period (~2 s, leaving time for handoff launchers) instead of waiting the full
+  timeout. Per-window and total elapsed times are printed. After cold-starting a
   browser, Spacekeeper waits for its `SingletonSocket` and a short settle
   window before launching the next window of the same browser. Broken saved
   commands (such as bare `sweeflow` or rewritten single-string Chromium PWA

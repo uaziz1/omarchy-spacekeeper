@@ -29,6 +29,7 @@ CONFIG = os.environ.get("SPACEKEEPER_CONFIG") or os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "omarchy", "spacekeeper.toml")
 STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "omarchy", "monitor-workspaces")
 WAIT = 20          # seconds to wait for a window to appear
+EXIT_GRACE = 2.0   # seconds to keep waiting after a launched process/scope exits cleanly (handoff)
 POLL = 0.15        # seconds between client polls while waiting for a window
 SETTLE = 0.2       # brief settle after a new window appears
 BROWSER_COLD_SETTLE = 1.5  # seconds after cold-starting a browser before next launch of same browser
@@ -478,12 +479,52 @@ def confirm_close(addr):
     return True
 
 
+def _cgroup_v2_path(pid):
+    """Return the unified cgroup v2 relative path for pid (e.g. '/user.slice/.../app-....scope'), or ''."""
+    if not pid or pid <= 0:
+        return ""
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("0::"):
+                    return line[3:].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _scope_has_procs(scope_path):
+    """True if the cgroup v2 scope at scope_path still has live processes."""
+    if not scope_path or not os.path.isdir("/sys/fs/cgroup"):
+        return False
+    procs_file = os.path.join("/sys/fs/cgroup", scope_path.lstrip("/"), "cgroup.procs")
+    try:
+        with open(procs_file, encoding="utf-8", errors="replace") as f:
+            return bool(f.read().strip())
+    except OSError:
+        return False
+
+
 class Launch:
-    """Tracks a launched process so non-zero exits stop waiting immediately."""
+    """Tracks a launched process (and its systemd scope) so non-zero exits stop
+    immediately and clean exits without a window stop after EXIT_GRACE."""
 
     def __init__(self, proc=None, error=None):
         self.proc = proc
         self.error = error
+        self.parent_cgroup = _cgroup_v2_path(os.getpid()) if proc is not None else ""
+        self.scope_cgroup = ""
+        self._capture_scope()
+
+    def _capture_scope(self):
+        if self.proc is None or self.scope_cgroup:
+            return
+        pid = getattr(self.proc, "pid", None)
+        if not pid or pid <= 0:
+            return
+        cg = _cgroup_v2_path(pid)
+        if cg and cg != self.parent_cgroup and cg.endswith(".scope"):
+            self.scope_cgroup = cg
 
     def poll_error(self):
         if self.error:
@@ -491,10 +532,36 @@ class Launch:
         if self.proc is None:
             return None
         rc = self.proc.poll()
-        if rc is None or rc == 0:
+        if rc is None:
+            self._capture_scope()
+            return None
+        if rc == 0:
             return None
         self.error = f"exited with status {rc}"
         return self.error
+
+    def is_alive(self):
+        """True while the launched process, its process group, or its systemd scope is still running."""
+        if self.proc is None:
+            return True
+        rc = self.proc.poll()
+        if rc is None:
+            self._capture_scope()
+            return True
+        if rc != 0:
+            return False
+        if self.scope_cgroup:
+            return _scope_has_procs(self.scope_cgroup)
+        pgid = getattr(self.proc, "pid", None)
+        if pgid and pgid > 0 and pgid != os.getpgrp():
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+        return False
 
     def close(self):
         pass
@@ -1266,6 +1333,17 @@ def wait_launches(wave, before, settle_until=None):
                 item["elapsed"] = time.time() - item["t0"]
                 item["launch"].close()
                 continue
+            # If the launched process/scope has ended cleanly, keep waiting only
+            # for EXIT_GRACE (covers handoff launchers); cold-starting browsers
+            # keep the full WAIT since wrapper scripts may spawn a new scope.
+            if not item.get("was_cold") and not item["launch"].is_alive():
+                now = time.time()
+                exited_at = item.setdefault("exited_at", now)
+                if now - exited_at >= EXIT_GRACE:
+                    item["error"] = "exited without opening a window"
+                    item["elapsed"] = now - item["t0"]
+                    item["launch"].close()
+                    continue
             still.append(item)
         pending = still
         if pending and time.time() >= deadline:
