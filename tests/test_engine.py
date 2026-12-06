@@ -624,6 +624,21 @@ class EngineTest(unittest.TestCase):
         row = json.loads(out)["spaces"][0]
         self.assertEqual((row["block"], row["monitorLabel"]), (0, "Built-in display"))
 
+    def test_blocks_read_new_state_file_then_old(self):
+        new = os.path.join(self.tmp.name, "monitors", "workspaces")
+        old = os.path.join(self.tmp.name, "monitor-workspaces")
+        sk = load_engine()
+        sk.STATE_FILES = [new, old]
+        self.assertEqual(sk.blocks(), [])
+        with open(old, "w") as f:
+            f.write("0\tDP-1\tOld Monitor\n")
+        self.assertEqual(sk.blocks(), [(0, "DP-1", "Old Monitor")])
+        os.makedirs(os.path.dirname(new))
+        with open(new, "w") as f:
+            f.write("0\tDP-2\tLeft\n1\tDP-3\tRight\n2\tDP-1\tLG HDR WQHD 123\n")
+        self.assertEqual(sk.block_of("LG HDR WQHD", sk.blocks()), 2)
+        self.assertEqual(sk.ws_id({"monitor": "LG HDR WQHD", "workspace": 1}), 21)
+
     # ------------------------------------------------- resolver & snapshot bugs
 
     def _setup_fake_proc(self, procs, executables=None, desktop_files=None):

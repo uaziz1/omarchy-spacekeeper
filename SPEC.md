@@ -139,7 +139,7 @@ pin = ["slack"]              # window classes (regex) that always open here
   launched before it moves.
 - **Multiple monitors**: workspace numbers are slots on the space's monitor,
   using Omarchy's per-monitor blocks of ten
-  (`~/.local/state/omarchy/monitor-workspaces`).
+  (`~/.local/state/omarchy/monitors/workspaces`, `monitor-workspaces` before Omarchy 4.6).
 
 ## IPC and CLI
 

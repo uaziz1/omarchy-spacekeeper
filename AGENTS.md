@@ -53,7 +53,7 @@ Check every visual change with a screenshot (`grim -o <monitor>`), and keyboard 
 - Hyprland window rules match the whole class; Spacekeeper pins in the service instead, from `openwindow` events (address comes without `0x`).
 - `hl.dsp.send_key_state` does not reliably reach Chromium's "close all tabs?" dialog; `wtype -k Return` with the window focused, about a second after re-requesting close, does. wtype is optional.
 - Workspace reorders use `hl.dsp.workspace.change_id` with a parking id (99999+). Check every renumber against `hyprctl workspaces`, undo completed steps on failure, and save nothing.
-- Omarchy numbers workspaces in blocks of ten per monitor (`~/.local/state/omarchy/monitor-workspaces`); a space's `workspace` is the slot on its monitor.
+- Omarchy numbers workspaces in blocks of ten per monitor (`~/.local/state/omarchy/monitors/workspaces`, `monitor-workspaces` before Omarchy 4.6); a space's `workspace` is the slot on its monitor.
 - Browser session files are Chromium SNSS command logs (`<profile>/Sessions/Session_*`); see `session_windows()`. Windows are matched to Hyprland by active-tab title, then fuzzily, then by a title that is part of a tab URL (pages still loading).
 - Hyprland window addresses are reused quickly; don't trust an address across a close in tests.
 - `git commit` after `python3 -m unittest … | tail -1` won't stop on failures; check the result, not the pipe.

@@ -27,7 +27,10 @@ import difflib, fcntl, glob, json, os, re, shlex, shutil, stat, struct, subproce
 HOME = os.path.expanduser("~")
 CONFIG = os.environ.get("SPACEKEEPER_CONFIG") or os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.join(HOME, ".config")), "omarchy", "spacekeeper.toml")
-STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "omarchy", "monitor-workspaces")
+_OMARCHY_STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "omarchy")
+# Omarchy's per-monitor workspace blocks: monitors/workspaces since Omarchy 4.6,
+# monitor-workspaces before. The first file that exists wins.
+STATE_FILES = [os.path.join(_OMARCHY_STATE, "monitors", "workspaces"), os.path.join(_OMARCHY_STATE, "monitor-workspaces")]
 WAIT = 20          # seconds to wait for a window to appear
 EXIT_GRACE = 2.0   # seconds to keep waiting after a launched process/scope exits cleanly (handoff)
 POLL = 0.15        # seconds between client polls while waiting for a window
@@ -498,15 +501,19 @@ def client(addr):
 
 def blocks():
     """[(block, connector, description)] from Omarchy's per-monitor numbering."""
-    rows = []
-    try:
-        for line in open(STATE):
+    for path in STATE_FILES:
+        try:
+            with open(path) as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        rows = []
+        for line in lines:
             f = line.rstrip("\n").split("\t")
             if len(f) >= 3 and f[0].isdigit():
                 rows.append((int(f[0]), f[1], f[2]))
-    except OSError:
-        pass
-    return rows
+        return rows
+    return []
 
 
 def default_block(rows=None):
